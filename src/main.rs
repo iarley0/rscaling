@@ -137,6 +137,11 @@ fn cmd_info() {
     let portal = rscaling::pipewire_portal::ScreenCastPortalStatus::probe();
     println!("Zero-copy capture: {} (pipewire={}, portal={}, drm={})", caps.active_strategy, caps.pipewire_lib, caps.xdg_desktop_portal, caps.drm_render_node);
     println!("ScreenCast portal: {}", portal.notes);
+    println!(
+        "PipeWire native shim: {} | SNI tray: {}",
+        rscaling::pipewire_stream::pipewire_native_version().unwrap_or_else(|| "disabled".to_string()),
+        cfg!(feature = "tray-sni")
+    );
     println!("IPC socket: {}", rscaling::hotkey::default_socket_path().display());
     println!("Features: gpu={} gui={}", cfg!(feature = "gpu"), cfg!(feature = "gui"));
     println!("Scaling algorithms (10): nearest, bilinear, sharp-bilinear, bicubic-cas, fsr, nis, sgsr, ls1 (+ls1_p), anime4k (S/M/L/VL/UL), xbr");

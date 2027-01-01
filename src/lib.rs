@@ -15,6 +15,7 @@ pub mod hotkey;
 pub mod linux_capture;
 pub mod lsfg;
 pub mod pipewire_portal;
+pub mod pipewire_stream;
 pub mod profiles;
 pub mod scalers;
 pub mod settings;
@@ -330,6 +331,7 @@ show_captured = 1\n";
     fn portal_probe_and_tray_status_work() {
         let status = pipewire_portal::ScreenCastPortalStatus::probe();
         assert!(!status.notes.is_empty());
+        assert!(pipewire_stream::pipewire_native_version().is_some());
         let mut tray = tray::TrayStatus::default();
         tray.update(true, false, "Active");
         assert!(tray.active);

@@ -98,7 +98,10 @@ impl RscalingApp {
         }
 
         let hotkey_server = match HotkeyServer::start() {
-            Ok(s) => Some(s),
+            Ok(s) => {
+                let _ = crate::tray::spawn_tray_icon();
+                Some(s)
+            }
             Err(e) => {
                 status_line = format!("{status_line} | IPC off: {e}");
                 None
@@ -438,7 +441,7 @@ impl eframe::App for RscalingApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("rscaling v0.5")
+                        RichText::new("rscaling v0.6")
                             .size(18.0)
                             .strong()
                             .color(Color32::from_rgb(110, 205, 255)),
@@ -946,7 +949,7 @@ fn configure_theme(ctx: &egui::Context) {
 pub fn run_gui() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("rscaling v0.5 — Lossless Scaling (Rust)")
+            .with_title("rscaling v0.6 — Lossless Scaling (Rust)")
             .with_inner_size([1080.0, 700.0])
             .with_min_inner_size([760.0, 500.0]),
         ..Default::default()
