@@ -167,10 +167,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let iy = floor(sy);
         let scx = max(f32(params.out_w) / f32(params.in_w), 1.0);
         let scy = max(f32(params.out_h) / f32(params.in_h), 1.0);
-        let shx = scx / max(floor(scx), 1.0);
-        let shy = scy / max(floor(scy), 1.0);
-        let u = ix + clamp(((sx - ix) - 0.5) * shx + 0.5, 0.0, 1.0) - 0.5;
-        let v = iy + clamp(((sy - iy) - 0.5) * shy + 0.5, 0.0, 1.0) - 0.5;
+        let reg_x = 0.5 - 0.5 / scx;
+        let reg_y = 0.5 - 0.5 / scy;
+        let dx = (sx - ix) - 0.5;
+        let dy = (sy - iy) - 0.5;
+        let u = ix + ((dx - clamp(dx, -reg_x, reg_x)) * scx + 0.5) - 0.5;
+        let v = iy + ((dy - clamp(dy, -reg_y, reg_y)) * scy + 0.5) - 0.5;
         color = sample_bilinear(u, v);
     } else if (params.algo == 4u) {
         let x0 = i32(floor(fx));
@@ -294,7 +296,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let mn_l = min(luma(e), min(min(luma(b), luma(h)), min(luma(d), luma(f))));
     let mx_l = max(luma(e), max(max(luma(b), luma(h)), max(luma(d), luma(f))));
     let headroom = max(min(mn_l, 1.0 - mx_l), 0.0);
-    let lobe_max = (0.18 + 0.30 * clamp(params.sharpness, 0.0, 1.0)) * params.strength;
+    // Cap strictly below 0.25 (AMD FidelityFX RCAS limit = 0.1875) so 1 + 4*lobe >= 0.20 always.
+    let lobe_max = clamp(0.1875 * clamp(params.sharpness, 0.0, 1.0) * params.strength, 0.0, 0.20);
     let lobe = -clamp(headroom / (mx_l + 1e-4), 0.0, lobe_max);
     let out = ((b + d + f + h) * lobe + e) / (1.0 + 4.0 * lobe);
     let dst_stride = select(params.w, params.dst_stride, params.dst_stride > 0u);

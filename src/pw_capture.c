@@ -8,10 +8,17 @@
 #include <string.h>
 #include <pthread.h>
 
+#define RSCALING_PW_MAX_DIM 16384u
+
+static pthread_once_t g_pw_init_once = PTHREAD_ONCE_INIT;
+
+static void do_pw_init(void) {
+    pw_init(NULL, NULL);
+}
+
 struct rscaling_pw_capture {
     struct pw_thread_loop *loop;
     struct pw_stream *stream;
-    struct spa_hook listener;
     struct spa_video_info_raw format;
     int has_format;
     pthread_mutex_t mu;
@@ -23,62 +30,100 @@ struct rscaling_pw_capture {
 
 static void on_param_changed(void *userdata, uint32_t id, const struct spa_pod *param) {
     struct rscaling_pw_capture *cap = userdata;
-    if (param == NULL || id != SPA_PARAM_Format)
+    if (param == NULL || id != SPA_PARAM_Format) {
         return;
-    if (spa_format_video_raw_parse(param, &cap->format) < 0)
+    }
+    if (spa_format_video_raw_parse(param, &cap->format) < 0) {
         return;
+    }
     cap->has_format = 1;
 }
 
 static void on_process(void *userdata) {
     struct rscaling_pw_capture *cap = userdata;
     struct pw_buffer *b = pw_stream_dequeue_buffer(cap->stream);
-    if (!b)
+    if (b == NULL) {
         return;
+    }
 
     struct spa_buffer *buf = b->buffer;
-    if (!cap->has_format || buf->n_datas == 0 || buf->datas[0].data == NULL) {
+    if (!cap->has_format || buf == NULL || buf->n_datas == 0 ||
+        buf->datas[0].data == NULL || buf->datas[0].chunk == NULL) {
         pw_stream_queue_buffer(cap->stream, b);
         return;
     }
 
     uint32_t w = cap->format.size.width;
     uint32_t h = cap->format.size.height;
-    uint32_t stride = buf->datas[0].chunk->stride;
+    int32_t raw_stride = buf->datas[0].chunk->stride;
     uint32_t offset = buf->datas[0].chunk->offset;
-    uint8_t *src = (uint8_t *)buf->datas[0].data + offset;
+    uint32_t chunk_size = buf->datas[0].chunk->size;
+    uint32_t maxsize = buf->datas[0].maxsize;
 
-    if (w > 0 && h > 0 && stride >= w * 4) {
-        size_t need = (size_t)w * (size_t)h * 4;
-        pthread_mutex_lock(&cap->mu);
-        if (cap->frame_w != w || cap->frame_h != h || cap->frame_buf == NULL) {
-            uint8_t *nb = realloc(cap->frame_buf, need);
-            if (nb) {
-                cap->frame_buf = nb;
-                cap->frame_w = w;
-                cap->frame_h = h;
-            }
-        }
-        if (cap->frame_buf != NULL) {
-            for (uint32_t y = 0; y < h; y++) {
-                uint8_t *row_in = src + (size_t)y * stride;
-                uint8_t *row_out = cap->frame_buf + (size_t)y * w * 4;
-                if (cap->format.format == SPA_VIDEO_FORMAT_BGRx ||
-                    cap->format.format == SPA_VIDEO_FORMAT_BGRA) {
-                    for (uint32_t x = 0; x < w; x++) {
-                        row_out[x * 4 + 0] = row_in[x * 4 + 2];
-                        row_out[x * 4 + 1] = row_in[x * 4 + 1];
-                        row_out[x * 4 + 2] = row_in[x * 4 + 0];
-                        row_out[x * 4 + 3] = 255;
-                    }
-                } else {
-                    memcpy(row_out, row_in, (size_t)w * 4);
-                }
-            }
-            cap->frame_seq++;
-        }
-        pthread_mutex_unlock(&cap->mu);
+    if (w == 0 || h == 0 || w > RSCALING_PW_MAX_DIM || h > RSCALING_PW_MAX_DIM ||
+        raw_stride <= 0) {
+        pw_stream_queue_buffer(cap->stream, b);
+        return;
     }
+
+    size_t row_bytes = (size_t)w * 4u;
+    size_t stride = (size_t)raw_stride;
+    if (stride < row_bytes) {
+        pw_stream_queue_buffer(cap->stream, b);
+        return;
+    }
+
+    size_t required_span = (size_t)(h - 1u) * stride + row_bytes;
+    if ((size_t)offset > (size_t)maxsize ||
+        required_span > (size_t)maxsize - (size_t)offset) {
+        pw_stream_queue_buffer(cap->stream, b);
+        return;
+    }
+    if (chunk_size > 0 && required_span > (size_t)chunk_size) {
+        pw_stream_queue_buffer(cap->stream, b);
+        return;
+    }
+
+    const uint8_t *src = (const uint8_t *)buf->datas[0].data + offset;
+    size_t need = (size_t)w * (size_t)h * 4u;
+
+    pthread_mutex_lock(&cap->mu);
+    if (cap->frame_w != w || cap->frame_h != h || cap->frame_buf == NULL) {
+        uint8_t *nb = realloc(cap->frame_buf, need);
+        if (nb != NULL) {
+            cap->frame_buf = nb;
+            cap->frame_w = w;
+            cap->frame_h = h;
+        }
+    }
+
+    /* Only copy if allocation matches current frame dimensions (prevents overflow on realloc failure) */
+    if (cap->frame_buf != NULL && cap->frame_w == w && cap->frame_h == h) {
+        uint32_t fmt = cap->format.format;
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *row_in = src + (size_t)y * stride;
+            uint8_t *row_out = cap->frame_buf + (size_t)y * row_bytes;
+            if (fmt == SPA_VIDEO_FORMAT_BGRx || fmt == SPA_VIDEO_FORMAT_BGRA) {
+                for (uint32_t x = 0; x < w; x++) {
+                    row_out[x * 4u + 0u] = row_in[x * 4u + 2u];
+                    row_out[x * 4u + 1u] = row_in[x * 4u + 1u];
+                    row_out[x * 4u + 2u] = row_in[x * 4u + 0u];
+                    row_out[x * 4u + 3u] = (fmt == SPA_VIDEO_FORMAT_BGRA) ? row_in[x * 4u + 3u] : 255u;
+                }
+            } else if (fmt == SPA_VIDEO_FORMAT_RGBx) {
+                for (uint32_t x = 0; x < w; x++) {
+                    row_out[x * 4u + 0u] = row_in[x * 4u + 0u];
+                    row_out[x * 4u + 1u] = row_in[x * 4u + 1u];
+                    row_out[x * 4u + 2u] = row_in[x * 4u + 2u];
+                    row_out[x * 4u + 3u] = 255u;
+                }
+            } else {
+                memcpy(row_out, row_in, row_bytes);
+            }
+        }
+        cap->frame_seq++;
+    }
+    pthread_mutex_unlock(&cap->mu);
 
     pw_stream_queue_buffer(cap->stream, b);
 }
@@ -90,7 +135,7 @@ static const struct pw_stream_events stream_events = {
 };
 
 int rscaling_pw_available(void) {
-    pw_init(NULL, NULL);
+    pthread_once(&g_pw_init_once, do_pw_init);
     return 1;
 }
 
@@ -99,14 +144,19 @@ const char *rscaling_pw_header_version(void) {
 }
 
 struct rscaling_pw_capture *rscaling_pw_start(uint32_t node_id) {
-    pw_init(NULL, NULL);
+    pthread_once(&g_pw_init_once, do_pw_init);
+
     struct rscaling_pw_capture *cap = calloc(1, sizeof(*cap));
-    if (!cap)
+    if (cap == NULL) {
         return NULL;
-    pthread_mutex_init(&cap->mu, NULL);
+    }
+    if (pthread_mutex_init(&cap->mu, NULL) != 0) {
+        free(cap);
+        return NULL;
+    }
 
     cap->loop = pw_thread_loop_new("rscaling-pw", NULL);
-    if (!cap->loop) {
+    if (cap->loop == NULL) {
         pthread_mutex_destroy(&cap->mu);
         free(cap);
         return NULL;
@@ -127,7 +177,7 @@ struct rscaling_pw_capture *rscaling_pw_start(uint32_t node_id) {
         &stream_events,
         cap
     );
-    if (!cap->stream) {
+    if (cap->stream == NULL) {
         pw_thread_loop_unlock(cap->loop);
         pw_thread_loop_destroy(cap->loop);
         pthread_mutex_destroy(&cap->mu);
@@ -144,6 +194,7 @@ struct rscaling_pw_capture *rscaling_pw_start(uint32_t node_id) {
     struct spa_fraction min_fps = SPA_FRACTION(0, 1);
     struct spa_fraction max_fps = SPA_FRACTION(240, 1);
 
+    /* Index 0 is the default value; indices 1..4 are the accepted enum alternatives */
     const struct spa_pod *params[1];
     params[0] = spa_pod_builder_add_object(
         &b,
@@ -151,7 +202,8 @@ struct rscaling_pw_capture *rscaling_pw_start(uint32_t node_id) {
         SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
         SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
         SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(
-            4,
+            5,
+            SPA_VIDEO_FORMAT_BGRx,
             SPA_VIDEO_FORMAT_BGRx,
             SPA_VIDEO_FORMAT_BGRA,
             SPA_VIDEO_FORMAT_RGBx,
@@ -175,7 +227,16 @@ struct rscaling_pw_capture *rscaling_pw_start(uint32_t node_id) {
     }
 
     pw_thread_loop_unlock(cap->loop);
-    pw_thread_loop_start(cap->loop);
+    if (pw_thread_loop_start(cap->loop) < 0) {
+        pw_thread_loop_lock(cap->loop);
+        pw_stream_destroy(cap->stream);
+        pw_thread_loop_unlock(cap->loop);
+        pw_thread_loop_destroy(cap->loop);
+        pthread_mutex_destroy(&cap->mu);
+        free(cap);
+        return NULL;
+    }
+
     return cap;
 }
 
@@ -186,16 +247,18 @@ int rscaling_pw_take_frame(
     uint32_t *out_h,
     uint64_t *last_seq
 ) {
-    if (!cap)
+    if (cap == NULL || out_ptr == NULL || out_w == NULL || out_h == NULL || last_seq == NULL) {
         return 0;
+    }
     pthread_mutex_lock(&cap->mu);
-    if (cap->frame_buf == NULL || cap->frame_seq == *last_seq) {
+    if (cap->frame_buf == NULL || cap->frame_w == 0 || cap->frame_h == 0 ||
+        cap->frame_seq == *last_seq) {
         pthread_mutex_unlock(&cap->mu);
         return 0;
     }
-    size_t len = (size_t)cap->frame_w * (size_t)cap->frame_h * 4;
+    size_t len = (size_t)cap->frame_w * (size_t)cap->frame_h * 4u;
     uint8_t *copy = malloc(len);
-    if (!copy) {
+    if (copy == NULL) {
         pthread_mutex_unlock(&cap->mu);
         return 0;
     }
@@ -213,8 +276,9 @@ void rscaling_pw_free_frame(uint8_t *ptr) {
 }
 
 void rscaling_pw_stop(struct rscaling_pw_capture *cap) {
-    if (!cap)
+    if (cap == NULL) {
         return;
+    }
     pw_thread_loop_stop(cap->loop);
     pw_stream_destroy(cap->stream);
     pw_thread_loop_destroy(cap->loop);

@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{Anime4kTier, CaptureApi, FrameGenVersion, LsfgMode, ScalingFitMode, ScalingMode, ScalingType, Settings, SyncMode};
+use crate::settings::{
+    Anime4kTier, CaptureApi, FrameGenVersion, LsfgMode, ScalingFitMode, ScalingMode, ScalingType,
+    Settings, SyncMode,
+};
 
 /// Serializable game/global profile mirroring `LosslessScaling.dll`'s profile system.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -223,7 +226,8 @@ impl ProfileStore {
     }
 
     pub fn add_profile(&mut self, name: impl Into<String>, settings: &Settings) -> usize {
-        self.profiles.push(GameProfile::from_settings(name, settings));
+        self.profiles
+            .push(GameProfile::from_settings(name, settings));
         let idx = self.profiles.len() - 1;
         self.active_index = idx;
         idx

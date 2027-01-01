@@ -65,7 +65,7 @@ fn easu_pass(src: &RgbaFrame, out_w: usize, out_h: usize) -> RgbaFrame {
                         let c = src.get_rgba_clamped(sx, sy);
                         for ch in 0..3 {
                             acc[ch] += c[ch] * w;
-                            if ox >= 0 && ox <= 1 && oy >= 0 && oy <= 1 {
+                            if (0..=1).contains(&ox) && (0..=1).contains(&oy) {
                                 mn[ch] = mn[ch].min(c[ch]);
                                 mx[ch] = mx[ch].max(c[ch]);
                             }
@@ -95,8 +95,8 @@ fn easu_pass(src: &RgbaFrame, out_w: usize, out_h: usize) -> RgbaFrame {
 fn rcas_pass(src: &RgbaFrame, sharpness: f32) -> RgbaFrame {
     let mut dst = RgbaFrame::new(src.width, src.height);
     let sharp = sharpness.clamp(0.0, 1.0);
-    // Maps sharpness 0..1 to strength factor (higher sharpness => stronger negative lobe)
-    let lobe_max = 0.18 + 0.30 * sharp;
+    // AMD FidelityFX RCAS limit is 0.25 - 1/16 = 0.1875; staying <= 0.20 guarantees 1 + 4*lobe >= 0.20.
+    let lobe_max = (0.1875 * sharp).clamp(0.0, 0.20);
 
     for y in 0..src.height {
         let yi = y as isize;

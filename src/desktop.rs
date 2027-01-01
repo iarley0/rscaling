@@ -15,7 +15,11 @@ pub fn pick_open_image() -> Option<PathBuf> {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(PathBuf::from(s)) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
 }
 
 pub fn pick_save_image() -> Option<PathBuf> {
@@ -33,7 +37,11 @@ pub fn pick_save_image() -> Option<PathBuf> {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(PathBuf::from(s)) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
 }
 
 /// Install `rscaling.desktop` and SVG icon into XDG user directories.
@@ -51,11 +59,12 @@ pub fn install_desktop_entry() -> Result<String, String> {
     let desktop = format!(
         "[Desktop Entry]\nType=Application\nName=rscaling\n\
          Comment=Clean-room Rust scaling & frame generation (wgpu/Vulkan)\n\
-         Exec={} gui\nIcon=rscaling\nTerminal=false\nCategories=Game;Utility;Graphics;\n",
+         Exec=\"{}\" gui\nIcon=rscaling\nTerminal=false\nCategories=Game;Utility;Graphics;\n",
         exe.display()
     );
     std::fs::write(&desktop_path, desktop).map_err(|e| e.to_string())?;
-    std::fs::write(&icon_path, include_str!("../assets/rscaling.svg")).map_err(|e| e.to_string())?;
+    std::fs::write(&icon_path, include_str!("../assets/rscaling.svg"))
+        .map_err(|e| e.to_string())?;
     Ok(format!(
         "Installed:\n  {}\n  {}",
         desktop_path.display(),

@@ -1,4 +1,4 @@
-use crate::frame::{RgbaFrame, luma};
+use crate::frame::RgbaFrame;
 use crate::scalers::nearest::scale_bilinear;
 use crate::settings::Anime4kTier;
 
@@ -72,7 +72,7 @@ fn compute_luma_gradient(frame: &RgbaFrame) -> Vec<f32> {
             let d = frame.luma_at(xi, yi + 1);
             let dx = r - l;
             let dy = d - u;
-            grad[y * frame.width + x] = (dx * dx + dy * dy).sqrt() + 0.0 * luma(0.0, 0.0, 0.0);
+            grad[y * frame.width + x] = (dx * dx + dy * dy).sqrt();
         }
     }
     grad

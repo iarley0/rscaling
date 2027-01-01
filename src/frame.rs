@@ -48,8 +48,11 @@ impl RgbaFrame {
 
     #[inline]
     pub fn get_rgba(&self, x: usize, y: usize) -> [u8; 4] {
-        let cx = x.min(self.width.saturating_sub(1));
-        let cy = y.min(self.height.saturating_sub(1));
+        if self.width == 0 || self.height == 0 {
+            return [0, 0, 0, 255];
+        }
+        let cx = x.min(self.width - 1);
+        let cy = y.min(self.height - 1);
         let idx = (cy * self.width + cx) * 4;
         [
             self.data[idx],
@@ -130,7 +133,8 @@ impl RgbaFrame {
         let mut file = fs::File::create(path)?;
         write!(file, "P6\n{} {}\n255\n", self.width, self.height)?;
         let mut rgb = Vec::with_capacity(self.pixel_count() * 3);
-        for px in self.data.chunks_exact(4) {
+        let (pixels, _) = self.data.as_chunks::<4>();
+        for px in pixels {
             rgb.push(px[0]);
             rgb.push(px[1]);
             rgb.push(px[2]);
@@ -185,7 +189,10 @@ impl RgbaFrame {
         if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
             idx += 1;
         }
-        let expected_rgb = width * height * 3;
+        let expected_rgb = width
+            .checked_mul(height)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| "PPM dimensions overflow".to_string())?;
         if bytes.len() - idx < expected_rgb {
             return Err(format!(
                 "truncated PPM payload: got {}, expected {}",
@@ -194,7 +201,8 @@ impl RgbaFrame {
             ));
         }
         let mut frame = Self::new(width, height);
-        for (i, rgb) in bytes[idx..idx + expected_rgb].chunks_exact(3).enumerate() {
+        let (triples, _) = bytes[idx..idx + expected_rgb].as_chunks::<3>();
+        for (i, rgb) in triples.iter().enumerate() {
             let o = i * 4;
             frame.data[o] = rgb[0];
             frame.data[o + 1] = rgb[1];
@@ -219,7 +227,8 @@ impl RgbaFrame {
         {
             return Self::load_ppm(p);
         }
-        let img = image::open(p).map_err(|e| format!("failed to load image {}: {e}", p.display()))?;
+        let img =
+            image::open(p).map_err(|e| format!("failed to load image {}: {e}", p.display()))?;
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
         Self::from_raw(w as usize, h as usize, rgba.into_raw())
@@ -236,8 +245,12 @@ impl RgbaFrame {
                 .save_ppm(p)
                 .map_err(|e| format!("failed to save PPM {}: {e}", p.display()));
         }
-        let img = image::RgbaImage::from_raw(self.width as u32, self.height as u32, self.data.clone())
-            .ok_or_else(|| "invalid RGBA dimensions for image save".to_string())?;
+        let img = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+            self.width as u32,
+            self.height as u32,
+            &self.data,
+        )
+        .ok_or_else(|| "invalid RGBA dimensions for image save".to_string())?;
         img.save(p)
             .map_err(|e| format!("failed to save image {}: {e}", p.display()))
     }
@@ -249,7 +262,9 @@ impl RgbaFrame {
         }
         let mut mse = 0.0f64;
         let channels = (self.pixel_count() * 3) as f64;
-        for (a, b) in self.data.chunks_exact(4).zip(other.data.chunks_exact(4)) {
+        let (a_px, _) = self.data.as_chunks::<4>();
+        let (b_px, _) = other.data.as_chunks::<4>();
+        for (a, b) in a_px.iter().zip(b_px.iter()) {
             for c in 0..3 {
                 let d = a[c] as f64 - b[c] as f64;
                 mse += d * d;
@@ -305,7 +320,7 @@ impl RgbaFrame {
                 }
 
                 // Static top-left HUD bar (tests LSFG UI detection mask)
-                if x >= 8 && x < (width / 4).max(40) && y >= 8 && y < 28 {
+                if (8..(width / 4).max(40)).contains(&x) && (8..28).contains(&y) {
                     r = 20;
                     g = 20;
                     b = 20;

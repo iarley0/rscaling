@@ -31,7 +31,8 @@ pub fn scale_bilinear(src: &RgbaFrame, out_w: usize, out_h: usize) -> RgbaFrame 
     dst
 }
 
-/// Sharp-bilinear preserves crisp pixel blocks while avoiding uneven integer scaling shimmer.
+/// Sharp-bilinear preserves crisp pixel blocks at integer scales while smoothing
+/// only narrow 1-output-pixel transition bands at fractional scales.
 pub fn scale_sharp_bilinear(src: &RgbaFrame, out_w: usize, out_h: usize) -> RgbaFrame {
     let mut dst = RgbaFrame::new(out_w, out_h);
     let scale_x = (out_w as f32 / src.width.max(1) as f32).max(1.0);
@@ -39,21 +40,21 @@ pub fn scale_sharp_bilinear(src: &RgbaFrame, out_w: usize, out_h: usize) -> Rgba
     let inv_scale_x = src.width as f32 / out_w as f32;
     let inv_scale_y = src.height as f32 / out_h as f32;
 
-    let prescale_x = scale_x.floor().max(1.0);
-    let prescale_y = scale_y.floor().max(1.0);
-    let sharpness_x = scale_x / prescale_x;
-    let sharpness_y = scale_y / prescale_y;
+    let region_x = 0.5 - 0.5 / scale_x;
+    let region_y = 0.5 - 0.5 / scale_y;
 
     for y in 0..out_h {
-        let sy = (y as f32 + 0.5) * inv_scale_y;
-        let iy = sy.floor();
-        let fy = ((sy - iy) - 0.5) * sharpness_y + 0.5;
-        let sample_y = iy + fy.clamp(0.0, 1.0) - 0.5;
+        let ty = (y as f32 + 0.5) * inv_scale_y;
+        let iy = ty.floor();
+        let dy = (ty - iy) - 0.5;
+        let fy = (dy - dy.clamp(-region_y, region_y)) * scale_y + 0.5;
+        let sample_y = iy + fy - 0.5;
         for x in 0..out_w {
-            let sx = (x as f32 + 0.5) * inv_scale_x;
-            let ix = sx.floor();
-            let fx = ((sx - ix) - 0.5) * sharpness_x + 0.5;
-            let sample_x = ix + fx.clamp(0.0, 1.0) - 0.5;
+            let tx = (x as f32 + 0.5) * inv_scale_x;
+            let ix = tx.floor();
+            let dx = (tx - ix) - 0.5;
+            let fx = (dx - dx.clamp(-region_x, region_x)) * scale_x + 0.5;
+            let sample_x = ix + fx - 0.5;
             let rgb = src.sample_bilinear(sample_x, sample_y);
             dst.set_rgb_f32(x, y, rgb, 255);
         }

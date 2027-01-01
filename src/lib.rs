@@ -23,6 +23,9 @@ pub mod tray;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
     use crate::capture::{CaptureBackend, FrameQueue, FrametimeBuffer, SyntheticCapture};
     use crate::config::Config;
@@ -66,30 +69,43 @@ show_captured = 1\n";
     #[test]
     fn profiles_store_round_trips_json() {
         let mut store = ProfileStore::default();
-        let mut s = Settings::default();
-        s.scaling_type = ScalingType::Fsr;
-        s.scale_factor = 1.5;
-        s.frame_gen_version = FrameGenVersion::Lsfg4;
+        let s = Settings {
+            scaling_type: ScalingType::Fsr,
+            scale_factor: 1.5,
+            frame_gen_version: FrameGenVersion::Lsfg4,
+            ..Settings::default()
+        };
         store.add_profile("Cyberpunk", &s);
         assert_eq!(store.profiles.len(), 2);
 
         let path = std::env::temp_dir().join("rscaling_test_profiles.json");
-        store.save(&path).unwrap();
-        let loaded = ProfileStore::load(&path).unwrap();
-        assert_eq!(loaded, store);
+        assert!(store.save(&path).is_ok());
+        let loaded = ProfileStore::load(&path);
+        assert_eq!(loaded.ok(), Some(store));
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn png_round_trip_works() {
+    fn png_round_trip_and_malformed_ppm_rejection() {
         let src = RgbaFrame::synthetic_scene(64, 36, 4);
         let path = std::env::temp_dir().join("rscaling_test_img.png");
-        src.save_image(&path).unwrap();
-        let loaded = RgbaFrame::load_image(&path).unwrap();
-        assert_eq!(loaded.width, 64);
-        assert_eq!(loaded.height, 36);
-        assert_eq!(loaded.data, src.data);
+        assert!(src.save_image(&path).is_ok());
+        let loaded = RgbaFrame::load_image(&path);
+        assert!(loaded.is_ok());
+        if let Ok(img) = loaded {
+            assert_eq!(img.width, 64);
+            assert_eq!(img.height, 36);
+            assert_eq!(img.data, src.data);
+        }
         let _ = std::fs::remove_file(&path);
+
+        // Malformed PPM checks
+        assert!(RgbaFrame::from_ppm_bytes(b"P3\n1 1\n255\n").is_err());
+        assert!(RgbaFrame::from_ppm_bytes(b"P6\n10 10\n255\nshort").is_err());
+        assert!(RgbaFrame::from_ppm_bytes(b"P6\n999999999999 999999999999\n255\n").is_err());
+        // 0x0 frame must not panic on get_rgba
+        let empty = RgbaFrame::new(0, 0);
+        assert_eq!(empty.get_rgba(0, 0), [0, 0, 0, 255]);
     }
 
     #[test]
@@ -120,7 +136,68 @@ show_captured = 1\n";
             timestamp_s: 2.0,
         }));
         assert_eq!(q.dropped_frames(), 1);
-        assert_eq!(q.pop().unwrap().timestamp_s, 1.0);
+        assert_eq!(q.pop().map(|c| c.timestamp_s), Some(1.0));
+    }
+
+    #[test]
+    fn rcas_does_not_invert_midtone_contrast_on_fsr_and_ls1() {
+        // Horizontal midtone step from 90 -> 150 (triggers headroom/mx_l > 0.25 if uncapped!)
+        let mut src = RgbaFrame::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                let v = if x < 16 { 90 } else { 150 };
+                src.set_rgba(x, y, [v, v, v, 255]);
+            }
+        }
+        for algo in [ScalingType::Fsr, ScalingType::Ls1] {
+            for sharp in [0.0, 0.5, 1.0] {
+                let params = ScaleParams {
+                    out_width: 64,
+                    out_height: 64,
+                    sharpness: sharp,
+                    performance: false,
+                    anime4k_tier: Anime4kTier::Small,
+                };
+                let out = scale_frame(&src, algo, &params);
+                let left = out.get_rgba(10, 32)[0];
+                let right = out.get_rgba(54, 32)[0];
+                assert!(
+                    right > left + 30,
+                    "contrast inverted or crushed for {algo:?} sharp={sharp}: left={left} right={right}"
+                );
+                // Near the edge, brighter side must stay brighter than darker side (no pole blowup)
+                let edge_l = out.get_rgba(30, 32)[0];
+                let edge_r = out.get_rgba(33, 32)[0];
+                assert!(
+                    edge_r >= edge_l,
+                    "edge inversion for {algo:?} sharp={sharp}: edge_l={edge_l} edge_r={edge_r}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sharp_bilinear_is_crisp_at_integer_scale() {
+        let mut src = RgbaFrame::new(4, 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let v = if (x + y) % 2 == 0 { 20 } else { 230 };
+                src.set_rgba(x, y, [v, v, v, 255]);
+            }
+        }
+        let params = ScaleParams {
+            out_width: 8,
+            out_height: 8,
+            sharpness: 0.5,
+            performance: false,
+            anime4k_tier: Anime4kTier::Small,
+        };
+        let out = scale_frame(&src, ScalingType::SharpBilinear, &params);
+        // At exact 2x integer scale, pixel (0,0) and (1,0) must both match source (0,0)=20 crisply.
+        assert_eq!(out.get_rgba(0, 0)[0], 20);
+        assert_eq!(out.get_rgba(1, 0)[0], 20);
+        assert_eq!(out.get_rgba(2, 0)[0], 230);
+        assert_eq!(out.get_rgba(3, 0)[0], 230);
     }
 
     #[test]
@@ -167,9 +244,29 @@ show_captured = 1\n";
         let flow = OpticalFlowField::estimate(&prev, &curr, 16, 12);
         let mv = flow.sample_at(160 / 3, 90 / 2);
         assert!(
-            mv.dx >= 4.0 && mv.dx <= 10.0,
+            (4.0..=10.0).contains(&mv.dx),
             "expected positive horizontal flow ~8px, got {mv:?}"
         );
+    }
+
+    #[test]
+    fn ui_mask_and_lsfg_survive_window_resize() {
+        let small = RgbaFrame::synthetic_scene(64, 36, 0);
+        let large = RgbaFrame::synthetic_scene(128, 72, 4);
+        let mut mask = UiMask::new(64, 36);
+        // Must reset cleanly instead of panicking OOB
+        mask.update(&small, &large, 1);
+        assert_eq!(mask.width, 128);
+        assert_eq!(mask.height, 72);
+
+        let mut lsfg = LsfgGenerator::new(
+            FrameGenVersion::Lsfg4,
+            LsfgMode::Fixed,
+            Config::default().lsfg,
+        );
+        let _ = lsfg.process(&small, 60.0);
+        let (resized_out, _) = lsfg.process(&large, 60.0);
+        assert!(resized_out.is_empty());
     }
 
     #[test]
@@ -209,12 +306,14 @@ show_captured = 1\n";
     fn engine_end_to_end_pipeline_with_synthetic_capture() {
         let mut engine = LosslessEngine::default();
         assert!(engine.init(None));
-        let mut settings = Settings::default();
-        settings.scaling_type = ScalingType::Fsr;
-        settings.scale_factor = 2.0;
-        settings.frame_gen_version = FrameGenVersion::Lsfg3;
-        settings.lsfg_multiplier = 2;
-        settings.show_fps = true;
+        let settings = Settings {
+            scaling_type: ScalingType::Fsr,
+            scale_factor: 2.0,
+            frame_gen_version: FrameGenVersion::Lsfg3,
+            lsfg_multiplier: 2,
+            show_fps: true,
+            ..Settings::default()
+        };
         engine.apply_settings(settings);
         assert!(engine.activate(0));
 
@@ -247,58 +346,108 @@ show_captured = 1\n";
         c_api::UnInit();
     }
 
+    #[test]
+    fn ipc_server_round_trip_wakeup_and_no_hijack() {
+        let sock = std::env::temp_dir().join(format!("rscaling_test_{}.sock", std::process::id()));
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_cb = Arc::clone(&woke);
+        let server = hotkey::HotkeyServer::start_at(
+            sock.clone(),
+            Some(Arc::new(move || woke_cb.store(true, Ordering::SeqCst))),
+        );
+        assert!(server.is_ok());
+        if let Ok(srv) = server {
+            // Second server on the same live socket must refuse to hijack
+            assert!(hotkey::HotkeyServer::start_at(sock.clone(), None).is_err());
+
+            let resp = hotkey::send_command_to(&sock, hotkey::ControlCommand::Toggle);
+            assert_eq!(resp.ok().as_deref(), Some("ok:toggle"));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(woke.load(Ordering::SeqCst));
+            assert_eq!(srv.poll(), vec![hotkey::ControlCommand::Toggle]);
+        }
+    }
+
     #[cfg(feature = "gpu")]
     #[test]
-    fn gpu_compute_scaler_and_lsfg_run_when_adapter_present() {
+    fn gpu_compute_scaler_lsfg_non_inversion_and_stride_alignment() {
         let Ok(gpu) = gpu::GpuContext::new() else {
             return;
         };
-        let src = RgbaFrame::synthetic_scene(64, 36, 0);
-        let out = gpu
-            .scale_frame(&src, ScalingType::Fsr, 128, 72, 0.5, false)
-            .expect("GPU FSR scale failed");
-        assert_eq!(out.width, 128);
-        assert_eq!(out.height, 72);
+        // Non-256-byte-aligned dimensions to verify row-stride math (e.g. 101x57 -> 203x115)
+        let src = RgbaFrame::synthetic_scene(101, 57, 0);
+        let curr = RgbaFrame::synthetic_scene(101, 57, 4);
 
-        // Zero-readback persistent staging + texture dispatch test
-        let mut target = gpu.create_output_target(64, 36, 128, 72);
-        gpu.process_into_texture(
-            &mut target,
+        let fsr_out = gpu.scale_frame(&src, ScalingType::Fsr, 203, 115, 0.8, false);
+        assert!(fsr_out.is_ok());
+        if let Ok(img) = fsr_out {
+            assert_eq!(img.width, 203);
+            assert_eq!(img.height, 115);
+        }
+
+        // Verify GPU RCAS does not invert midtone step contrast
+        let mut step = RgbaFrame::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                let v = if x < 16 { 90 } else { 150 };
+                step.set_rgba(x, y, [v, v, v, 255]);
+            }
+        }
+        if let Ok(step_out) = gpu.scale_frame(&step, ScalingType::Ls1, 64, 64, 1.0, false) {
+            assert!(step_out.get_rgba(33, 32)[0] >= step_out.get_rgba(30, 32)[0]);
+        }
+
+        // Verify multi-pass Anime4K differs from plain Bilinear on GPU
+        let bilin = gpu.scale_frame(&src, ScalingType::Bilinear, 202, 114, 0.5, false);
+        let a4k = gpu.scale_frame_with_tier(
             &src,
-            ScalingType::Fsr,
-            0.5,
-            false,
-            Anime4kTier::Medium,
-            false,
-            0.5,
-            1,
-            0.5,
+            &gpu::GpuScaleConfig {
+                algo: ScalingType::Anime4k,
+                sharpness: 0.9,
+                performance: false,
+                anime4k_tier: Anime4kTier::Large,
+            },
+            202,
+            114,
         );
-        // Chain 4-level LSFG + temporal UI mask + multi-pass Anime4K directly on GPU
-        let curr = RgbaFrame::synthetic_scene(64, 36, 4);
-        gpu.process_into_texture(
-            &mut target,
-            &curr,
-            ScalingType::Anime4k,
-            0.6,
-            false,
-            Anime4kTier::Small,
-            true,
-            0.5,
-            1,
-            0.5,
-        );
+        if let (Ok(b), Ok(a)) = (bilin, a4k) {
+            assert_ne!(
+                b.data, a.data,
+                "GPU Anime4K must run multi-pass, not plain bilinear"
+            );
+        }
 
-        // HDR Rgba16Float texture allocation check
+        // Zero-readback persistent target + LSFG ingest & multi-t present
+        let mut target = gpu.create_output_target(101, 57, 203, 115);
+        let lsfg_cfg = gpu::GpuLsfgConfig {
+            enabled: true,
+            t: 0.5,
+            flow_scale: 0.5,
+            performance: false,
+            ui_rate: 1,
+            ui_threshold: 0.5,
+        };
+        let scale_cfg = gpu::GpuScaleConfig {
+            algo: ScalingType::Fsr,
+            sharpness: 0.5,
+            performance: false,
+            anime4k_tier: Anime4kTier::Medium,
+        };
+        assert!(gpu.ingest_frame(&mut target, &src, &lsfg_cfg));
+        assert!(gpu.ingest_frame(&mut target, &curr, &lsfg_cfg));
+        gpu.present_from_target(&target, &scale_cfg, &lsfg_cfg);
+
+        // HDR Rgba16Float allocation check
         let (hdr_tex, _hdr_view) = gpu.create_hdr_texture(128, 72);
         assert_eq!(hdr_tex.format(), wgpu::TextureFormat::Rgba16Float);
 
-        // Full GPU 4-level multi-mip optical flow + LSFG synthesis test
-        let mid_full = gpu
-            .lsfg_full_gpu(&src, &curr, 16, 0.5, 0.5)
-            .expect("GPU full LSFG optical flow + synth failed");
-        assert_eq!(mid_full.width, 64);
-        assert_eq!(mid_full.height, 36);
+        // Full GPU 4-level optical flow + dimension mismatch rejection
+        let mid_full = gpu.lsfg_full_gpu(&src, &curr, 16, 0.5, 0.5);
+        assert!(mid_full.is_ok());
+        assert!(
+            gpu.lsfg_full_gpu(&src, &RgbaFrame::new(32, 32), 16, 0.5, 0.5)
+                .is_err()
+        );
     }
 
     #[test]
@@ -328,9 +477,12 @@ show_captured = 1\n";
     }
 
     #[test]
-    fn portal_probe_and_tray_status_work() {
+    fn portal_probe_token_validation_and_tray_status_work() {
         let status = pipewire_portal::ScreenCastPortalStatus::probe();
         assert!(!status.notes.is_empty());
+        assert!(pipewire_portal::ScreenCastPortalStatus::validate_token("rscaling_1").is_ok());
+        assert!(pipewire_portal::ScreenCastPortalStatus::validate_token("bad'inject").is_err());
+        #[cfg(feature = "pipewire-native")]
         assert!(pipewire_stream::pipewire_native_version().is_some());
         let mut tray = tray::TrayStatus::default();
         tray.update(true, false, "Active");

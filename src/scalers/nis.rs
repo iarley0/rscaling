@@ -47,7 +47,10 @@ pub fn scale_nis(src: &RgbaFrame, out_w: usize, out_h: usize, sharpness: f32) ->
 
             // Directional sharpening along gradient normal
             let (nx, ny) = if edge_mag > 1e-3 {
-                (gx / (gx * gx + gy * gy).sqrt(), gy / (gx * gx + gy * gy).sqrt())
+                (
+                    gx / (gx * gx + gy * gy).sqrt(),
+                    gy / (gx * gx + gy * gy).sqrt(),
+                )
             } else {
                 (1.0, 0.0)
             };

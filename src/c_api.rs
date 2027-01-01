@@ -1,7 +1,10 @@
 //! C ABI exports mirroring the 11 functions exported by `Lossless.dll` (3.3.0.0).
-#![allow(unsafe_code)]
+#![allow(
+    unsafe_code,
+    reason = "C ABI exports require #[unsafe(no_mangle)] to match Lossless.dll symbols"
+)]
 
-use std::ffi::c_void;
+use std::ffi::{CString, c_void};
 use std::sync::{Mutex, OnceLock};
 
 use crate::engine::LosslessEngine;
@@ -38,7 +41,10 @@ pub extern "C" fn Activate(window_handle: usize) -> bool {
         .unwrap_or(false)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches Lossless.dll 32-parameter ApplySettings C ABI"
+)]
 #[unsafe(no_mangle)]
 pub extern "C" fn ApplySettings(
     scaling_mode: i32,
@@ -140,14 +146,28 @@ pub extern "C" fn ApplySettings(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn GetAdapterNames() -> *const u8 {
-    static NAME: &[u8] = b"Default Vulkan / CPU Software Adapter\0";
-    NAME.as_ptr()
+    static ADAPTERS: OnceLock<CString> = OnceLock::new();
+    let s = ADAPTERS.get_or_init(|| {
+        let joined = global_engine()
+            .lock()
+            .map(|e| e.get_adapter_names().join(";"))
+            .unwrap_or_else(|_| "CPU Software Adapter".to_string());
+        CString::new(joined).unwrap_or_default()
+    });
+    s.as_ptr().cast::<u8>()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn GetDisplayNames() -> *const u8 {
-    static NAME: &[u8] = b"Primary Display\0";
-    NAME.as_ptr()
+    static DISPLAYS: OnceLock<CString> = OnceLock::new();
+    let s = DISPLAYS.get_or_init(|| {
+        let joined = global_engine()
+            .lock()
+            .map(|e| e.get_display_names().join(";"))
+            .unwrap_or_else(|_| "Primary Display".to_string());
+        CString::new(joined).unwrap_or_default()
+    });
+    s.as_ptr().cast::<u8>()
 }
 
 #[unsafe(no_mangle)]

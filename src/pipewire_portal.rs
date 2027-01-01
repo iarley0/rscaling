@@ -1,4 +1,4 @@
-//! PipeWire + `xdg-desktop-portal` ScreenCast integration (Wayland zero-copy session control).
+//! PipeWire + `xdg-desktop-portal` ScreenCast integration (Wayland session probing & handshake).
 
 use std::process::Command;
 
@@ -45,30 +45,20 @@ impl ScreenCastPortalStatus {
         }
     }
 
-    /// Request a ScreenCast session handle via `org.freedesktop.portal.ScreenCast.CreateSession`.
-    /// Returns the D-Bus object path if the portal accepts the session.
-    pub fn create_session(token: &str) -> Result<String, String> {
-        let arg = format!(
-            "{{'handle_token': <'{token}'>, 'session_handle_token': <'{token}_sess'>}}"
-        );
-        let out = Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                "org.freedesktop.portal.Desktop",
-                "--object-path",
-                "/org/freedesktop/portal/desktop",
-                "--method",
-                "org.freedesktop.portal.ScreenCast.CreateSession",
-                &arg,
-            ])
-            .output()
-            .map_err(|e| format!("gdbus unavailable: {e}"))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    /// Validate a D-Bus ScreenCast token (alphanumeric/underscore only) before constructing request options.
+    pub fn validate_token(token: &str) -> Result<&str, String> {
+        if token.is_empty()
+            || token.len() > 64
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(
+                "invalid ScreenCast handle token (use 1..=64 ASCII alphanumeric/_ chars)"
+                    .to_string(),
+            );
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        Ok(token)
     }
 }
 
@@ -92,7 +82,9 @@ fn query_portal_u32(property: &str) -> Option<u32> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    // Typical gdbus output: "(<uint32 7>,)"
-    text.split_whitespace()
-        .find_map(|tok| tok.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok())
+    text.split_whitespace().find_map(|tok| {
+        tok.trim_end_matches(|c: char| !c.is_ascii_digit())
+            .parse::<u32>()
+            .ok()
+    })
 }

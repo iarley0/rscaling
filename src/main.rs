@@ -122,7 +122,7 @@ fn print_help() {
          \trscaling demo-lsfg [--multiplier <n>] [--output-dir <dir>] [--gpu]\n\
          \n\
          ALGORITHMS:\n\
-         \tnearest, bilinear, sharp-bilinear, bicubic-cas, fsr, nis, sgsr, ls1, anime4k, xbr"
+         \tnearest, bilinear, sharp-bilinear, bicubic-cas, fsr, nis, sgsr, ls1, ls1_p, anime4k(-s|-m|-l|-vl|-ul), xbr"
     );
 }
 
@@ -135,18 +135,35 @@ fn cmd_info() {
     println!("Refresh rate: {:.1} Hz", engine.get_dwm_refresh_rate());
     let caps = rscaling::capture_stream::ZeroCopyCapabilities::probe();
     let portal = rscaling::pipewire_portal::ScreenCastPortalStatus::probe();
-    println!("Zero-copy capture: {} (pipewire={}, portal={}, drm={})", caps.active_strategy, caps.pipewire_lib, caps.xdg_desktop_portal, caps.drm_render_node);
+    println!(
+        "Zero-copy capture: {} (pipewire={}, portal={}, drm={})",
+        caps.active_strategy, caps.pipewire_lib, caps.xdg_desktop_portal, caps.drm_render_node
+    );
     println!("ScreenCast portal: {}", portal.notes);
     println!(
         "PipeWire native shim: {} | SNI tray: {}",
-        rscaling::pipewire_stream::pipewire_native_version().unwrap_or_else(|| "disabled".to_string()),
+        rscaling::pipewire_stream::pipewire_native_version()
+            .unwrap_or_else(|| "disabled".to_string()),
         cfg!(feature = "tray-sni")
     );
-    println!("IPC socket: {}", rscaling::hotkey::default_socket_path().display());
-    println!("Features: gpu={} gui={}", cfg!(feature = "gpu"), cfg!(feature = "gui"));
-    println!("Scaling algorithms (10): nearest, bilinear, sharp-bilinear, bicubic-cas, fsr, nis, sgsr, ls1 (+ls1_p), anime4k (S/M/L/VL/UL), xbr");
-    println!("Frame generation: LSFG 1/2/3/4 (Fixed 2x..20x & Adaptive target FPS, UI mask, optical flow)");
-    println!("C ABI exports (11): Init, UnInit, Activate, ApplySettings, GetAdapterNames, GetDisplayNames, GetDwmRefreshRate, GetForegroundWindowEx, IsWindowsBuildAtLeast, SetDriverSettings, SetWindowsSettings");
+    println!(
+        "IPC socket: {}",
+        rscaling::hotkey::default_socket_path().display()
+    );
+    println!(
+        "Features: gpu={} gui={}",
+        cfg!(feature = "gpu"),
+        cfg!(feature = "gui")
+    );
+    println!(
+        "Scaling algorithms (10): nearest, bilinear, sharp-bilinear, bicubic-cas, fsr, nis, sgsr, ls1 (+ls1_p), anime4k (S/M/L/VL/UL), xbr"
+    );
+    println!(
+        "Frame generation: LSFG 1/2/3/4 (Fixed 2x..20x & Adaptive target FPS, UI mask, optical flow)"
+    );
+    println!(
+        "C ABI exports (11): Init, UnInit, Activate, ApplySettings, GetAdapterNames, GetDisplayNames, GetDwmRefreshRate, GetForegroundWindowEx, IsWindowsBuildAtLeast, SetDriverSettings, SetWindowsSettings"
+    );
 }
 
 fn cmd_ctl(args: &[String]) -> Result<(), String> {
@@ -176,7 +193,10 @@ fn cmd_windows() {
 
 fn cmd_displays() {
     for d in linux_capture::list_displays() {
-        println!("{} — {}x{} @ {:.2} Hz", d.name, d.width, d.height, d.refresh_hz);
+        println!(
+            "{} — {}x{} @ {:.2} Hz",
+            d.name, d.width, d.height, d.refresh_hz
+        );
     }
 }
 
@@ -195,9 +215,21 @@ fn cmd_profiles() {
 
 fn cmd_capture(args: &[String]) -> Result<(), String> {
     let out = flag_value(args, "--output").ok_or_else(|| "missing --output <path>".to_string())?;
-    let win_idx: Option<usize> = flag_value(args, "--window").and_then(|s| s.parse().ok());
     let wins = linux_capture::list_windows();
-    let target = win_idx.and_then(|i| wins.get(i));
+    let target = if let Some(raw_idx) = flag_value(args, "--window") {
+        let idx: usize = raw_idx
+            .parse()
+            .map_err(|_| format!("invalid --window index '{raw_idx}'"))?;
+        let win = wins.get(idx).ok_or_else(|| {
+            format!(
+                "--window index {idx} out of range (found {} windows; run `rscaling windows`)",
+                wins.len()
+            )
+        })?;
+        Some(win)
+    } else {
+        None
+    };
     let frame = linux_capture::capture_once(target)?;
     frame.save_image(&out)?;
     println!("Captured {}x{} -> {out}", frame.width, frame.height);
@@ -220,10 +252,24 @@ fn cmd_config(args: &[String]) {
     print!("{}", cfg.to_ini());
 }
 
+fn parse_algo_spec(name: &str) -> Result<(ScalingType, bool, Anime4kTier), String> {
+    let lower = name.to_ascii_lowercase();
+    let algo = ScalingType::from_name(&lower)
+        .ok_or_else(|| format!("unknown scaling algorithm: {name}"))?;
+    let perf = lower == "ls1_p";
+    let tier = match lower.as_str() {
+        "anime4k-s" => Anime4kTier::Small,
+        "anime4k-l" => Anime4kTier::Large,
+        "anime4k-vl" => Anime4kTier::VeryLarge,
+        "anime4k-ul" => Anime4kTier::UltraLarge,
+        _ => Anime4kTier::Medium,
+    };
+    Ok((algo, perf, tier))
+}
+
 fn cmd_scale(args: &[String]) -> Result<(), String> {
     let algo_name = flag_value(args, "--algo").unwrap_or_else(|| "ls1".to_string());
-    let algo = ScalingType::from_name(&algo_name)
-        .ok_or_else(|| format!("unknown scaling algorithm: {algo_name}"))?;
+    let (algo, perf, tier) = parse_algo_spec(&algo_name)?;
     let factor: f32 = flag_value(args, "--factor")
         .unwrap_or_else(|| "2.0".to_string())
         .parse()
@@ -232,7 +278,7 @@ fn cmd_scale(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| "0.5".to_string())
         .parse()
         .map_err(|_| "invalid --sharpness".to_string())?;
-    let use_gpu = args.iter().any(|a| a == "--gpu");
+    let want_gpu = args.iter().any(|a| a == "--gpu");
 
     let src = if let Some(input) = flag_value(args, "--input") {
         RgbaFrame::load_image(input)?
@@ -241,28 +287,41 @@ fn cmd_scale(args: &[String]) -> Result<(), String> {
     };
 
     let mut params = ScaleParams::from_factor(&src, factor, sharpness);
-    params.anime4k_tier = Anime4kTier::Medium;
+    params.performance = perf;
+    params.anime4k_tier = tier;
 
     let t0 = Instant::now();
-    let dst = if use_gpu {
+    let (dst, used_gpu) = if want_gpu {
         #[cfg(feature = "gpu")]
         {
             let ctx = rscaling::gpu::GpuContext::new()?;
-            ctx.scale_frame(&src, algo, params.out_width, params.out_height, params.sharpness, false)?
+            let out = ctx.scale_frame_with_tier(
+                &src,
+                &rscaling::gpu::GpuScaleConfig {
+                    algo,
+                    sharpness: params.sharpness,
+                    performance: params.performance,
+                    anime4k_tier: params.anime4k_tier,
+                },
+                params.out_width,
+                params.out_height,
+            )?;
+            (out, true)
         }
         #[cfg(not(feature = "gpu"))]
         {
-            scale_frame(&src, algo, &params)
+            eprintln!("warning: --gpu requested but built without 'gpu' feature; using CPU");
+            (scale_frame(&src, algo, &params), false)
         }
     } else {
-        scale_frame(&src, algo, &params)
+        (scale_frame(&src, algo, &params), false)
     };
     let elapsed = t0.elapsed();
 
     println!(
         "{} ({}): {}x{} -> {}x{} in {:.2} ms",
         algo.display_name(),
-        if use_gpu { "GPU" } else { "CPU" },
+        if used_gpu { "GPU" } else { "CPU" },
         src.width,
         src.height,
         dst.width,
@@ -295,14 +354,14 @@ fn cmd_bench(args: &[String]) {
         .parse()
         .unwrap_or(3)
         .max(1);
-    let use_gpu = args.iter().any(|a| a == "--gpu");
+    let want_gpu = args.iter().any(|a| a == "--gpu");
 
     let src = RgbaFrame::synthetic_scene(width, height, 0);
     let out_w = ((width as f32 * factor).round() as usize).max(1);
     let out_h = ((height as f32 * factor).round() as usize).max(1);
 
     #[cfg(feature = "gpu")]
-    let gpu = if use_gpu {
+    let gpu = if want_gpu {
         match rscaling::gpu::GpuContext::new() {
             Ok(g) => {
                 println!("GPU Adapter: {} ({})", g.adapter_name, g.backend_name);
@@ -317,9 +376,23 @@ fn cmd_bench(args: &[String]) {
         None
     };
 
+    #[cfg(feature = "gpu")]
+    let using_gpu = gpu.is_some();
+    #[cfg(not(feature = "gpu"))]
+    let using_gpu = {
+        if want_gpu {
+            eprintln!("warning: built without 'gpu' feature; running CPU benchmark");
+        }
+        false
+    };
+
     println!(
         "Benchmark: {width}x{height} -> {out_w}x{out_h} ({iters} iters each, {})",
-        if use_gpu { "GPU wgpu" } else { "CPU reference" }
+        if using_gpu {
+            "GPU wgpu"
+        } else {
+            "CPU reference"
+        }
     );
 
     let algos = [
@@ -348,7 +421,17 @@ fn cmd_bench(args: &[String]) {
         for _ in 0..iters {
             #[cfg(feature = "gpu")]
             if let Some(g) = &gpu {
-                let _ = g.scale_frame(&src, algo, out_w, out_h, 0.5, perf);
+                let _ = g.scale_frame_with_tier(
+                    &src,
+                    &rscaling::gpu::GpuScaleConfig {
+                        algo,
+                        sharpness: 0.5,
+                        performance: perf,
+                        anime4k_tier: tier,
+                    },
+                    out_w,
+                    out_h,
+                );
                 continue;
             }
             let _ = scale_frame(&src, algo, &params);
@@ -378,12 +461,14 @@ fn cmd_demo_lsfg(args: &[String]) -> Result<(), String> {
         let name = engine.enable_gpu()?;
         println!("Using GPU: {name}");
     }
-    let mut settings = Settings::default();
-    settings.scaling_type = ScalingType::Fsr;
-    settings.scale_factor = 1.5;
-    settings.frame_gen_version = FrameGenVersion::Lsfg4;
-    settings.lsfg_multiplier = mult;
-    settings.show_fps = true;
+    let settings = Settings {
+        scaling_type: ScalingType::Fsr,
+        scale_factor: 1.5,
+        frame_gen_version: FrameGenVersion::Lsfg4,
+        lsfg_multiplier: mult,
+        show_fps: true,
+        ..Settings::default()
+    };
     engine.apply_settings(settings);
     engine.activate(0);
 
@@ -411,7 +496,5 @@ fn cmd_demo_lsfg(args: &[String]) -> Result<(), String> {
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].clone())
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }

@@ -28,7 +28,12 @@ impl OpticalFlowField {
     }
 
     /// Estimate motion field using block-matching SAD (Sum of Absolute Differences) on luma.
-    pub fn estimate(prev: &RgbaFrame, curr: &RgbaFrame, block_size: usize, search_radius: i32) -> Self {
+    pub fn estimate(
+        prev: &RgbaFrame,
+        curr: &RgbaFrame,
+        block_size: usize,
+        search_radius: i32,
+    ) -> Self {
         let bs = block_size.max(4);
         let w = prev.width.min(curr.width);
         let h = prev.height.min(curr.height);
@@ -58,8 +63,19 @@ impl OpticalFlowField {
                 for dy in (-search_radius..=search_radius).step_by(2) {
                     for dx in (-search_radius..=search_radius).step_by(2) {
                         let sad = block_sad(
-                            &prev_luma, &curr_luma, prev.width, prev.height, curr.width,
-                            curr.height, x0, y0, x1, y1, dx, dy, step,
+                            &prev_luma,
+                            &curr_luma,
+                            prev.width,
+                            prev.height,
+                            curr.width,
+                            curr.height,
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            dx,
+                            dy,
+                            step,
                         );
                         if sad < best_sad {
                             best_sad = sad;
@@ -77,8 +93,19 @@ impl OpticalFlowField {
                             continue;
                         }
                         let sad = block_sad(
-                            &prev_luma, &curr_luma, prev.width, prev.height, curr.width,
-                            curr.height, x0, y0, x1, y1, dx, dy, step,
+                            &prev_luma,
+                            &curr_luma,
+                            prev.width,
+                            prev.height,
+                            curr.width,
+                            curr.height,
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            dx,
+                            dy,
+                            step,
                         );
                         if sad < best_sad {
                             best_sad = sad;
@@ -124,11 +151,11 @@ impl UiMask {
     }
 
     pub fn update(&mut self, prev: &RgbaFrame, curr: &RgbaFrame, rate: u32) {
-        if prev.width != self.width
-            || prev.height != self.height
-            || curr.width != self.width
-            || curr.height != self.height
-        {
+        if prev.width != curr.width || prev.height != curr.height {
+            *self = Self::new(curr.width, curr.height);
+            return;
+        }
+        if curr.width != self.width || curr.height != self.height {
             *self = Self::new(curr.width, curr.height);
         }
         let alpha = (0.15 * rate.max(1) as f32).clamp(0.05, 0.9);
@@ -248,6 +275,13 @@ impl LsfgGenerator {
             return (Vec::new(), None);
         };
 
+        // Reset temporal state cleanly on resolution changes instead of reading mismatched strides.
+        if prev.width != curr.width || prev.height != curr.height {
+            self.prev_frame = Some(curr.clone());
+            self.ui_mask = Some(UiMask::new(curr.width, curr.height));
+            return (Vec::new(), None);
+        }
+
         let ts = self.schedule_fractions(base_fps);
         if ts.is_empty() {
             self.prev_frame = Some(curr.clone());
@@ -267,8 +301,7 @@ impl LsfgGenerator {
         }
 
         // Block size scales inversely with flow_scale (lower flow_scale => coarser/faster flow)
-        let block_size = ((16.0 / self.flow_scale.clamp(0.25, 1.0)).round() as usize)
-            .clamp(8, 32);
+        let block_size = ((16.0 / self.flow_scale.clamp(0.25, 1.0)).round() as usize).clamp(8, 32);
         let search_radius = if self.performance { 6 } else { 12 };
         let flow = OpticalFlowField::estimate(&prev, curr, block_size, search_radius);
 
@@ -285,6 +318,15 @@ impl LsfgGenerator {
 
     pub fn ui_mask(&self) -> Option<&UiMask> {
         self.ui_mask.as_ref()
+    }
+
+    pub fn prev_frame_ref(&self) -> Option<&RgbaFrame> {
+        self.prev_frame.as_ref()
+    }
+
+    pub fn advance_prev_only(&mut self, curr: &RgbaFrame) {
+        self.frame_counter += 1;
+        self.prev_frame = Some(curr.clone());
     }
 }
 
@@ -321,12 +363,21 @@ pub fn synthesize_frame(
             let p_prev = prev.sample_bilinear(fx - mv.dx * t, fy - mv.dy * t);
             let p_curr = curr.sample_bilinear(fx + mv.dx * inv_t, fy + mv.dy * inv_t);
 
-            // Disocclusion confidence penalty when residual error is high
-            let rgb = [
-                p_prev[0] * inv_t + p_curr[0] * t,
-                p_prev[1] * inv_t + p_curr[1] * t,
-                p_prev[2] * inv_t + p_curr[2] * t,
-            ];
+            // Disocclusion / warp inconsistency fallback to temporal blend
+            let d0 = p_prev[0] - p_curr[0];
+            let d1 = p_prev[1] - p_curr[1];
+            let d2 = p_prev[2] - p_curr[2];
+            let consistency = (d0 * d0 + d1 * d1 + d2 * d2).sqrt();
+            let occ_w = ((consistency - 0.35) * 2.0).clamp(0.0, 0.65);
+
+            let prev_c = prev.get_rgba_clamped(x as isize, y as isize);
+            let curr_c = curr.get_rgba_clamped(x as isize, y as isize);
+            let mut rgb = [0.0f32; 3];
+            for c in 0..3 {
+                let warped = p_prev[c] * inv_t + p_curr[c] * t;
+                let fallback = prev_c[c] * inv_t + curr_c[c] * t;
+                rgb[c] = warped * (1.0 - occ_w) + fallback * occ_w;
+            }
             out.set_rgb_f32(x, y, rgb, 255);
         }
     }
@@ -336,13 +387,17 @@ pub fn synthesize_frame(
 
 fn build_luma_plane(frame: &RgbaFrame) -> Vec<f32> {
     let mut out = Vec::with_capacity(frame.pixel_count());
-    for px in frame.data.chunks_exact(4) {
+    let (pixels, _) = frame.data.as_chunks::<4>();
+    for px in pixels {
         out.push(0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32);
     }
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "hot-loop SAD block kernel avoids struct construction overhead"
+)]
 fn block_sad(
     prev: &[f32],
     curr: &[f32],

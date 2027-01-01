@@ -3,7 +3,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
-use x11rb::protocol::xproto::{ConnectionExt as XprotoExt, ImageFormat};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as XprotoExt, ImageFormat};
 use x11rb::rust_connection::RustConnection;
 
 use crate::capture::{CaptureBackend, CapturedFrame};
@@ -53,18 +53,26 @@ pub fn active_window() -> Option<WindowInfo> {
     None
 }
 
-/// Persistent X11 capture session reusing one `RustConnection` across frames (no per-frame reconnect).
+/// Look up fresh geometry for a Hyprland window by its address (tracks moves & resizes).
+pub fn refresh_hyprland_window(address: &str) -> Option<WindowInfo> {
+    list_hyprland_windows()
+        .ok()?
+        .into_iter()
+        .find(|w| w.id == address)
+}
+
+/// Persistent X11 capture session reusing one `RustConnection` across frames.
+pub struct PersistentX11Capture {
+    conn: RustConnection,
+    window: u32,
+}
+
 impl std::fmt::Debug for PersistentX11Capture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PersistentX11Capture")
             .field("window", &self.window)
             .finish_non_exhaustive()
     }
-}
-
-pub struct PersistentX11Capture {
-    conn: RustConnection,
-    window: u32,
 }
 
 impl PersistentX11Capture {
@@ -76,38 +84,7 @@ impl PersistentX11Capture {
     }
 
     pub fn capture(&self) -> Result<RgbaFrame, String> {
-        let geom = self
-            .conn
-            .get_geometry(self.window)
-            .map_err(|e| e.to_string())?
-            .reply()
-            .map_err(|e| e.to_string())?;
-        let img = self
-            .conn
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                self.window,
-                0,
-                0,
-                geom.width,
-                geom.height,
-                !0,
-            )
-            .map_err(|e| e.to_string())?
-            .reply()
-            .map_err(|e| e.to_string())?;
-
-        let w = geom.width as usize;
-        let h = geom.height as usize;
-        let mut frame = RgbaFrame::new(w, h);
-        for (i, chunk) in img.data.chunks_exact(4).take(w * h).enumerate() {
-            let o = i * 4;
-            frame.data[o] = chunk[2];
-            frame.data[o + 1] = chunk[1];
-            frame.data[o + 2] = chunk[0];
-            frame.data[o + 3] = 255;
-        }
-        Ok(frame)
+        capture_x11_from_conn(&self.conn, self.window)
     }
 }
 
@@ -149,7 +126,8 @@ pub fn list_windows() -> Vec<WindowInfo> {
 pub fn capture_once(target: Option<&WindowInfo>) -> Result<RgbaFrame, String> {
     if let Some(win) = target {
         if win.backend == "x11" {
-            return capture_x11_window(win.id.parse::<u32>().map_err(|e| e.to_string())?);
+            let wid = win.id.parse::<u32>().map_err(|e| e.to_string())?;
+            return capture_x11_window(wid);
         }
         return capture_grim_region(win.x, win.y, win.width, win.height);
     }
@@ -243,8 +221,7 @@ fn list_hyprland_windows() -> Result<Vec<WindowInfo>, String> {
     if !out.status.success() {
         return Err("hyprctl clients failed".to_string());
     }
-    let parsed: Vec<HyprClient> =
-        serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let parsed: Vec<HyprClient> = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
     Ok(parsed
         .into_iter()
         .filter(|c| c.mapped && c.size[0] > 0 && c.size[1] > 0)
@@ -320,9 +297,9 @@ fn list_x11_monitors() -> Result<Vec<DisplayInfo>, String> {
             }
         }
         displays.push(DisplayInfo {
-            name: format!("CRTC-{}", crtc),
-            width: info.width as u32,
-            height: info.height as u32,
+            name: format!("CRTC-{crtc}"),
+            width: u32::from(info.width),
+            height: u32::from(info.height),
             refresh_hz: hz,
         });
     }
@@ -333,12 +310,25 @@ fn list_x11_windows() -> Result<Vec<WindowInfo>, String> {
     let (conn, screen_num) =
         RustConnection::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
     let screen = &conn.setup().roots[screen_num];
-    let tree = conn
-        .query_tree(screen.root)
+
+    let net_client_list = conn
+        .intern_atom(false, b"_NET_CLIENT_LIST")
         .map_err(|e| e.to_string())?
         .reply()
-        .map_err(|e| e.to_string())?;
-
+        .map_err(|e| e.to_string())?
+        .atom;
+    let net_wm_name = conn
+        .intern_atom(false, b"_NET_WM_NAME")
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map_err(|e| e.to_string())?
+        .atom;
+    let utf8_string = conn
+        .intern_atom(false, b"UTF8_STRING")
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map_err(|e| e.to_string())?
+        .atom;
     let wm_name_atom = conn
         .intern_atom(false, b"WM_NAME")
         .map_err(|e| e.to_string())?
@@ -346,8 +336,30 @@ fn list_x11_windows() -> Result<Vec<WindowInfo>, String> {
         .map_err(|e| e.to_string())?
         .atom;
 
+    // Prefer EWMH `_NET_CLIENT_LIST` (works on reparenting WMs); fall back to direct children of root.
+    let window_ids: Vec<u32> = conn
+        .get_property(
+            false,
+            screen.root,
+            net_client_list,
+            AtomEnum::WINDOW,
+            0,
+            512,
+        )
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().map(|it| it.collect::<Vec<u32>>()))
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| {
+            conn.query_tree(screen.root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|t| t.children)
+                .unwrap_or_default()
+        });
+
     let mut out = Vec::new();
-    for win in tree.children {
+    for win in window_ids {
         let Ok(geom_cookie) = conn.get_geometry(win) else {
             continue;
         };
@@ -358,10 +370,17 @@ fn list_x11_windows() -> Result<Vec<WindowInfo>, String> {
             continue;
         }
         let title = conn
-            .get_property(false, win, wm_name_atom, x11rb::protocol::xproto::AtomEnum::STRING, 0, 256)
+            .get_property(false, win, net_wm_name, utf8_string, 0, 256)
             .ok()
             .and_then(|c| c.reply().ok())
             .and_then(|r| String::from_utf8(r.value).ok())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                conn.get_property(false, win, wm_name_atom, AtomEnum::STRING, 0, 256)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|r| String::from_utf8(r.value).ok())
+            })
             .unwrap_or_default();
         if title.is_empty() {
             continue;
@@ -370,10 +389,10 @@ fn list_x11_windows() -> Result<Vec<WindowInfo>, String> {
             id: win.to_string(),
             title,
             app_class: "x11".to_string(),
-            x: geom.x as i32,
-            y: geom.y as i32,
-            width: geom.width as u32,
-            height: geom.height as u32,
+            x: i32::from(geom.x),
+            y: i32::from(geom.y),
+            width: u32::from(geom.width),
+            height: u32::from(geom.height),
             backend: "x11".to_string(),
         });
     }
@@ -384,12 +403,16 @@ fn capture_x11_root() -> Result<RgbaFrame, String> {
     let (conn, screen_num) =
         RustConnection::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
     let screen = &conn.setup().roots[screen_num];
-    capture_x11_window(screen.root)
+    capture_x11_from_conn(&conn, screen.root)
 }
 
 fn capture_x11_window(window: u32) -> Result<RgbaFrame, String> {
     let (conn, _) =
         RustConnection::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
+    capture_x11_from_conn(&conn, window)
+}
+
+fn capture_x11_from_conn(conn: &RustConnection, window: u32) -> Result<RgbaFrame, String> {
     let geom = conn
         .get_geometry(window)
         .map_err(|e| e.to_string())?
@@ -409,16 +432,34 @@ fn capture_x11_window(window: u32) -> Result<RgbaFrame, String> {
         .reply()
         .map_err(|e| e.to_string())?;
 
-    let w = geom.width as usize;
-    let h = geom.height as usize;
+    if img.depth != 24 && img.depth != 32 {
+        return Err(format!(
+            "unsupported X11 ZPixmap depth {} (expected 24 or 32)",
+            img.depth
+        ));
+    }
+
+    let w = usize::from(geom.width);
+    let h = usize::from(geom.height);
+    let expected = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "X11 image dimensions overflow".to_string())?;
+    if img.data.len() < expected {
+        return Err(format!(
+            "truncated X11 ZPixmap payload: got {}, expected {expected}",
+            img.data.len()
+        ));
+    }
+
     let mut frame = RgbaFrame::new(w, h);
-    // X11 ZPixmap on 24/32-bit visuals is typically BGRX
-    for (i, chunk) in img.data.chunks_exact(4).take(w * h).enumerate() {
+    let (chunks, _) = img.data[..expected].as_chunks::<4>();
+    for (i, chunk) in chunks.iter().enumerate() {
         let o = i * 4;
         frame.data[o] = chunk[2];
         frame.data[o + 1] = chunk[1];
         frame.data[o + 2] = chunk[0];
-        frame.data[o + 3] = 255;
+        frame.data[o + 3] = if img.depth == 32 { chunk[3] } else { 255 };
     }
     Ok(frame)
 }

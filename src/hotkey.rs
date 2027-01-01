@@ -1,9 +1,13 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::Duration;
 
 /// Global hotkey / external IPC command sent by `rscaling ctl <cmd>` or compositor keybinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,52 +44,126 @@ impl ControlCommand {
 
 /// Default per-user Unix domain socket path for global hotkey IPC.
 pub fn default_socket_path() -> PathBuf {
-    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(runtime).join("rscaling.sock")
+    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR")
+        && !runtime.is_empty()
+    {
+        return PathBuf::from(runtime).join("rscaling.sock");
+    }
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "user".to_string());
+    let sanitized: String = user
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    PathBuf::from(format!("/tmp/rscaling-{sanitized}.sock"))
 }
 
-/// Non-blocking IPC server allowing global Wayland/X11 compositor binds to control `rscaling`.
-#[derive(Debug)]
+pub type WakeupFn = Arc<dyn Fn() + Send + Sync>;
+
+/// Non-blocking IPC server allowing global Wayland/X11 compositor binds and tray actions to control `rscaling`.
 pub struct HotkeyServer {
     pub socket_path: PathBuf,
     rx: Receiver<ControlCommand>,
+    running: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for HotkeyServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HotkeyServer")
+            .field("socket_path", &self.socket_path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HotkeyServer {
     pub fn start() -> Result<Self, String> {
-        let socket_path = default_socket_path();
+        Self::start_at(default_socket_path(), None)
+    }
+
+    pub fn start_with_wakeup(wakeup: Option<WakeupFn>) -> Result<Self, String> {
+        Self::start_at(default_socket_path(), wakeup)
+    }
+
+    pub fn start_at(socket_path: PathBuf, wakeup: Option<WakeupFn>) -> Result<Self, String> {
         if socket_path.exists() {
-            let _ = std::fs::remove_file(&socket_path);
+            // Do not hijack a live running instance; only unlink a stale socket.
+            if UnixStream::connect(&socket_path).is_ok() {
+                return Err(format!(
+                    "another rscaling instance is already listening on {}",
+                    socket_path.display()
+                ));
+            }
+            if let Err(e) = std::fs::remove_file(&socket_path) {
+                return Err(format!(
+                    "failed to remove stale socket {}: {e}",
+                    socket_path.display()
+                ));
+            }
         }
+
         let listener = UnixListener::bind(&socket_path)
             .map_err(|e| format!("failed to bind IPC socket {}: {e}", socket_path.display()))?;
-        let (tx, rx) = mpsc::channel();
+        if let Err(e) =
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+        {
+            eprintln!(
+                "warning: could not set 0600 on {}: {e}",
+                socket_path.display()
+            );
+        }
+        if let Err(e) = listener.set_nonblocking(true) {
+            return Err(format!("failed to set nonblocking IPC socket: {e}"));
+        }
+
+        let (tx, rx) = mpsc::sync_channel(64);
+        let running = Arc::new(AtomicBool::new(true));
+        let run_flag = Arc::clone(&running);
 
         thread::Builder::new()
             .name("rscaling-ipc".to_string())
             .spawn(move || {
-                for conn in listener.incoming() {
-                    let Ok(mut stream) = conn else {
-                        continue;
-                    };
-                    let Ok(cloned) = stream.try_clone() else {
-                        continue;
-                    };
-                    let mut reader = BufReader::new(cloned);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).is_ok() {
-                        if let Some(cmd) = ControlCommand::parse(&line) {
-                            let _ = tx.send(cmd);
-                            let _ = writeln!(stream, "ok:{}", cmd.as_str());
-                        } else {
-                            let _ = writeln!(stream, "err:unknown command");
+                while run_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                            let Ok(cloned) = stream.try_clone() else {
+                                continue;
+                            };
+                            let mut reader = BufReader::new(cloned.take(256));
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_ok() {
+                                if let Some(cmd) = ControlCommand::parse(&line) {
+                                    if tx.try_send(cmd).is_ok() {
+                                        if let Some(wake) = &wakeup {
+                                            wake();
+                                        }
+                                        let _ = writeln!(stream, "ok:{}", cmd.as_str());
+                                    } else {
+                                        let _ = writeln!(stream, "err:queue full");
+                                    }
+                                } else {
+                                    let _ = writeln!(stream, "err:unknown command");
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(50));
                         }
                     }
                 }
             })
             .map_err(|e| format!("failed to spawn IPC thread: {e}"))?;
 
-        Ok(Self { socket_path, rx })
+        Ok(Self {
+            socket_path,
+            rx,
+            running,
+        })
     }
 
     pub fn poll(&self) -> Vec<ControlCommand> {
@@ -99,18 +177,31 @@ impl HotkeyServer {
 
 impl Drop for HotkeyServer {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket_path);
+        self.running.store(false, Ordering::Relaxed);
+        if self.socket_path.exists()
+            && let Err(e) = std::fs::remove_file(&self.socket_path)
+        {
+            eprintln!(
+                "warning: failed to remove IPC socket {}: {e}",
+                self.socket_path.display()
+            );
+        }
     }
 }
 
 /// Send a control command to a running `rscaling` GUI instance via IPC socket.
 pub fn send_command(cmd: ControlCommand) -> Result<String, String> {
-    let path = default_socket_path();
-    let mut stream = UnixStream::connect(&path)
+    send_command_to(&default_socket_path(), cmd)
+}
+
+pub fn send_command_to(path: &Path, cmd: ControlCommand) -> Result<String, String> {
+    let mut stream = UnixStream::connect(path)
         .map_err(|e| format!("no running rscaling instance at {}: {e}", path.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     writeln!(stream, "{}", cmd.as_str()).map_err(|e| e.to_string())?;
     let mut resp = String::new();
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.take(256));
     reader.read_line(&mut resp).map_err(|e| e.to_string())?;
     Ok(resp.trim().to_string())
 }
@@ -121,7 +212,7 @@ pub fn register_hyprland_bind(mods: &str, key: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())?
         .display()
         .to_string();
-    let bind_arg = format!("{mods}, {key}, exec, {exe} ctl toggle");
+    let bind_arg = format!("{mods}, {key}, exec, \"{exe}\" ctl toggle");
     let out = Command::new("hyprctl")
         .args(["keyword", "bind", &bind_arg])
         .output()
@@ -129,5 +220,5 @@ pub fn register_hyprland_bind(mods: &str, key: &str) -> Result<String, String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    Ok(format!("Bound {mods}+{key} -> {exe} ctl toggle"))
+    Ok(format!("Bound {mods}+{key} -> \"{exe}\" ctl toggle"))
 }
