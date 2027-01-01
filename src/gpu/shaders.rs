@@ -16,7 +16,7 @@ struct ScaleParams {
     algo: u32,
     performance: u32,
     sharpness: f32,
-    _pad: f32,
+    out_stride: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: ScaleParams;
@@ -230,7 +230,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    dst_buf[gid.y * params.out_w + gid.x] = pack_rgba(vec4<f32>(color, 1.0));
+    let dst_stride = select(params.out_w, params.out_stride, params.out_stride > 0u);
+    dst_buf[gid.y * dst_stride + gid.x] = pack_rgba(vec4<f32>(color, 1.0));
 }
 "#;
 
@@ -241,6 +242,10 @@ struct PostParams {
     h: u32,
     sharpness: f32,
     strength: f32,
+    src_stride: u32,
+    dst_stride: u32,
+    _p0: u32,
+    _p1: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: PostParams;
@@ -265,7 +270,8 @@ fn pack_rgba(c: vec3<f32>) -> u32 {
 fn load_rgb(x: i32, y: i32) -> vec3<f32> {
     let cx = u32(clamp(x, 0, i32(params.w) - 1));
     let cy = u32(clamp(y, 0, i32(params.h) - 1));
-    return unpack_rgb(src_buf[cy * params.w + cx]);
+    let stride = select(params.w, params.src_stride, params.src_stride > 0u);
+    return unpack_rgb(src_buf[cy * stride + cx]);
 }
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -291,7 +297,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lobe_max = (0.18 + 0.30 * clamp(params.sharpness, 0.0, 1.0)) * params.strength;
     let lobe = -clamp(headroom / (mx_l + 1e-4), 0.0, lobe_max);
     let out = ((b + d + f + h) * lobe + e) / (1.0 + 4.0 * lobe);
-    dst_buf[gid.y * params.w + gid.x] = pack_rgba(out);
+    let dst_stride = select(params.w, params.dst_stride, params.dst_stride > 0u);
+    dst_buf[gid.y * dst_stride + gid.x] = pack_rgba(out);
 }
 "#;
 
@@ -302,6 +309,10 @@ struct PostParams {
     h: u32,
     sharpness: f32,
     strength: f32,
+    src_stride: u32,
+    dst_stride: u32,
+    _p0: u32,
+    _p1: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: PostParams;
@@ -326,7 +337,8 @@ fn pack_rgba(c: vec3<f32>) -> u32 {
 fn load_rgb(x: i32, y: i32) -> vec3<f32> {
     let cx = u32(clamp(x, 0, i32(params.w) - 1));
     let cy = u32(clamp(y, 0, i32(params.h) - 1));
-    return unpack_rgb(src_buf[cy * params.w + cx]);
+    let stride = select(params.w, params.src_stride, params.src_stride > 0u);
+    return unpack_rgb(src_buf[cy * stride + cx]);
 }
 
 fn grad_at(x: i32, y: i32) -> f32 {
@@ -359,7 +371,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let blend = clamp((0.25 + 0.55 * params.sharpness) * max(best_g - g0, 0.0) * params.strength, 0.0, 0.65);
-    dst_buf[gid.y * params.w + gid.x] = pack_rgba(mix(center, best, blend));
+    let dst_stride = select(params.w, params.dst_stride, params.dst_stride > 0u);
+    dst_buf[gid.y * dst_stride + gid.x] = pack_rgba(mix(center, best, blend));
 }
 "#;
 

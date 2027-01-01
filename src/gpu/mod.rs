@@ -17,7 +17,7 @@ struct ScaleUniforms {
     algo: u32,
     performance: u32,
     sharpness: f32,
-    _pad: f32,
+    out_stride: u32,
 }
 
 #[repr(C)]
@@ -27,6 +27,10 @@ struct PostUniforms {
     h: u32,
     sharpness: f32,
     strength: f32,
+    src_stride: u32,
+    dst_stride: u32,
+    _p0: u32,
+    _p1: u32,
 }
 
 #[repr(C)]
@@ -405,7 +409,9 @@ impl GpuContext {
 
         let active_in = scale_input_buf.as_ref().unwrap_or(&target.src_buf);
 
-        // Pass 1: Base spatial scale into scratch_a
+        // Pass 1: Base spatial scale into scratch_a with 256-byte aligned row stride
+        let aligned_row = align_256(ow * 4);
+        let stride_px = aligned_row / 4;
         let u = ScaleUniforms {
             in_w: iw,
             in_h: ih,
@@ -414,7 +420,7 @@ impl GpuContext {
             algo: algo as u32,
             performance: u32::from(performance),
             sharpness: sharpness.clamp(0.0, 1.0),
-            _pad: 0.0,
+            out_stride: stride_px,
         };
         let u_buf = self
             .device
@@ -508,7 +514,6 @@ impl GpuContext {
         } else {
             &target.scratch_b
         };
-        let aligned_row = align_256(ow * 4);
         encoder.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
                 buffer: final_buf,
@@ -598,7 +603,7 @@ impl GpuContext {
             algo: algo as u32,
             performance: u32::from(performance),
             sharpness: sharpness.clamp(0.0, 1.0),
-            _pad: 0.0,
+            out_stride: out_w as u32,
         };
         let uniform_buf = self
             .device
@@ -967,11 +972,16 @@ impl GpuContext {
         src: &wgpu::Buffer,
         dst: &wgpu::Buffer,
     ) {
+        let stride_px = align_256(w * 4) / 4;
         let u = PostUniforms {
             w,
             h,
             sharpness: sharpness.clamp(0.0, 1.0),
             strength,
+            src_stride: stride_px,
+            dst_stride: stride_px,
+            _p0: 0,
+            _p1: 0,
         };
         let u_buf = self
             .device

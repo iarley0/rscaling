@@ -531,11 +531,25 @@ impl eframe::App for RscalingApp {
                     ui.add_space(14.0);
                     ui.heading("Alvo de Captura");
                     ui.separator();
+                    let prev_synthetic = self.use_synthetic;
                     ui.checkbox(&mut self.use_synthetic, "Cena sintética (demo)");
+                    if prev_synthetic != self.use_synthetic {
+                        self.zero_copy_target = None;
+                        self.zero_copy_tex_id = None;
+                        if self.live_running {
+                            self.start_capture_stream();
+                        }
+                        self.status_line = if self.use_synthetic {
+                            "Alvo: Cena sintética".to_string()
+                        } else {
+                            "Alvo: Captura real (Wayland/X11)".to_string()
+                        };
+                    }
                     if !self.use_synthetic {
                         if ui.button("↻ Atualizar janelas").clicked() {
                             self.refresh_system();
                         }
+                        let mut changed_target = false;
                         egui::ScrollArea::vertical()
                             .max_height(200.0)
                             .show(ui, |ui| {
@@ -544,6 +558,7 @@ impl eframe::App for RscalingApp {
                                     .clicked()
                                 {
                                     self.selected_window = None;
+                                    changed_target = true;
                                 }
                                 for (i, win) in self.windows.iter().enumerate() {
                                     let label = if win.title.chars().count() > 26 {
@@ -555,15 +570,29 @@ impl eframe::App for RscalingApp {
                                     if ui
                                         .selectable_label(self.selected_window == Some(i), label)
                                         .on_hover_text(format!(
-                                            "{} ({}x{} - {})",
-                                            win.app_class, win.width, win.height, win.backend
+                                            "{} ({}x{} @ {},{} - {})",
+                                            win.app_class, win.width, win.height, win.x, win.y, win.backend
                                         ))
                                         .clicked()
                                     {
                                         self.selected_window = Some(i);
+                                        changed_target = true;
                                     }
                                 }
                             });
+                        if changed_target {
+                            self.zero_copy_target = None;
+                            self.zero_copy_tex_id = None;
+                            let target_name = self
+                                .selected_window
+                                .and_then(|i| self.windows.get(i))
+                                .map(|w| format!("{} ({}x{})", w.title, w.width, w.height))
+                                .unwrap_or_else(|| "Tela inteira".to_string());
+                            if self.live_running {
+                                self.start_capture_stream();
+                            }
+                            self.status_line = format!("Alvo selecionado: {target_name}");
+                        }
                     }
                     ui.add_space(12.0);
                     ui.label(
