@@ -438,7 +438,7 @@ impl eframe::App for RscalingApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("rscaling v0.4")
+                        RichText::new("rscaling v0.5")
                             .size(18.0)
                             .strong()
                             .color(Color32::from_rgb(110, 205, 255)),
@@ -885,6 +885,8 @@ impl RscalingApp {
             yes_no(self.caps.drm_render_node),
             yes_no(self.caps.grim_available),
         ));
+        let portal = crate::pipewire_portal::ScreenCastPortalStatus::probe();
+        ui.label(format!("• Portal ScreenCast: {}", portal.notes));
         ui.label(format!(
             "• IPC Socket: {}",
             self.hotkey_server
@@ -944,7 +946,7 @@ fn configure_theme(ctx: &egui::Context) {
 pub fn run_gui() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("rscaling v0.4 — Lossless Scaling (Rust)")
+            .with_title("rscaling v0.5 — Lossless Scaling (Rust)")
             .with_inner_size([1080.0, 700.0])
             .with_min_inner_size([760.0, 500.0]),
         ..Default::default()

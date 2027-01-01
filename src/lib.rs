@@ -14,9 +14,11 @@ pub mod gui;
 pub mod hotkey;
 pub mod linux_capture;
 pub mod lsfg;
+pub mod pipewire_portal;
 pub mod profiles;
 pub mod scalers;
 pub mod settings;
+pub mod tray;
 
 #[cfg(test)]
 mod tests {
@@ -286,6 +288,10 @@ show_captured = 1\n";
             0.5,
         );
 
+        // HDR Rgba16Float texture allocation check
+        let (hdr_tex, _hdr_view) = gpu.create_hdr_texture(128, 72);
+        assert_eq!(hdr_tex.format(), wgpu::TextureFormat::Rgba16Float);
+
         // Full GPU 4-level multi-mip optical flow + LSFG synthesis test
         let mid_full = gpu
             .lsfg_full_gpu(&src, &curr, 16, 0.5, 0.5)
@@ -318,5 +324,15 @@ show_captured = 1\n";
         let mut f = RgbaFrame::new(32, 32);
         cursor::draw_scaled_cursor(&mut f, 4, 4, 2);
         assert_eq!(f.get_rgba(4, 4), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn portal_probe_and_tray_status_work() {
+        let status = pipewire_portal::ScreenCastPortalStatus::probe();
+        assert!(!status.notes.is_empty());
+        let mut tray = tray::TrayStatus::default();
+        tray.update(true, false, "Active");
+        assert!(tray.active);
+        assert_eq!(tray.last_message, "Active");
     }
 }

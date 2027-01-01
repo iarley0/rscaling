@@ -88,6 +88,15 @@ pub enum GpuColorFormat {
     HdrRgba16Float,
 }
 
+impl GpuColorFormat {
+    pub fn to_wgpu(self) -> wgpu::TextureFormat {
+        match self {
+            Self::SdrRgba8 => wgpu::TextureFormat::Rgba8Unorm,
+            Self::HdrRgba16Float => wgpu::TextureFormat::Rgba16Float,
+        }
+    }
+}
+
 /// Persistent GPU output target + staging buffers (reallocated only when dimensions change).
 #[derive(Debug)]
 pub struct GpuOutputTarget {
@@ -204,6 +213,26 @@ impl GpuContext {
 
     pub fn device(&self) -> &wgpu::Device {
         &self.device
+    }
+
+    /// Create an HDR (`Rgba16Float`) texture descriptor for wide-gamut / HDR presentation pipelines.
+    pub fn create_hdr_texture(&self, width: u32, height: u32) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rscaling-hdr-rgba16f"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: GpuColorFormat::HdrRgba16Float.to_wgpu(),
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
     }
 
     /// Create or recreate persistent GPU buffers + output texture target for zero-readback rendering.
