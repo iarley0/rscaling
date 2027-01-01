@@ -488,10 +488,10 @@ impl RscalingApp {
                     self.step_pipeline(ctx, frame);
                 }
                 if ui.button("Abrir imagem...").clicked() {
-                    self.start_open_image_dialog();
+                    self.start_open_image_dialog(ctx);
                 }
                 if ui.button("Salvar imagem...").clicked() {
-                    self.start_save_image_dialog();
+                    self.start_save_image_dialog(ctx);
                 }
                 if ui.button("Overlay Click-Through").clicked() {
                     self.overlay_open = !self.overlay_open;
@@ -529,7 +529,9 @@ impl RscalingApp {
         ui.horizontal(|ui| {
             if ui.button("Aplicar e salvar config.ini").clicked() {
                 let parsed = Config::parse_ini(&self.config_text);
-                self.engine.config = parsed.clone();
+                self.live_frametimes =
+                    crate::capture::FrametimeBuffer::from_config(&parsed.capture);
+                self.engine.apply_config(parsed.clone());
                 self.config_text = parsed.to_ini();
                 if let Some(parent) = self.config_path.parent()
                     && let Err(e) = std::fs::create_dir_all(parent)
@@ -545,7 +547,8 @@ impl RscalingApp {
             if ui.button("Restaurar padrões").clicked() {
                 let def = Config::default();
                 self.config_text = def.to_ini();
-                self.engine.config = def;
+                self.live_frametimes = crate::capture::FrametimeBuffer::from_config(&def.capture);
+                self.engine.apply_config(def);
             }
         });
         ui.separator();

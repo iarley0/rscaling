@@ -233,7 +233,7 @@ impl RscalingApp {
         );
     }
 
-    pub(crate) fn start_capture_stream(&mut self) {
+    pub(crate) fn start_capture_stream(&mut self) -> bool {
         self.pending_lsfg_ts.clear();
         self.last_cap_ts = None;
         let source = if self.use_synthetic {
@@ -242,27 +242,33 @@ impl RscalingApp {
             match self.pipewire_node_input.trim().parse::<u32>() {
                 Ok(node_id) => CaptureSource::PipeWireNode(node_id),
                 Err(_) => {
+                    self.capture_stream = None;
                     self.status_line =
                         "Node ID PipeWire inválido (use inteiro positivo)".to_string();
-                    return;
+                    return false;
                 }
             }
         } else {
             CaptureSource::Desktop(self.selected_window().cloned())
         };
         self.capture_stream = Some(CaptureStream::start_source(source));
+        true
     }
 
     pub(crate) fn toggle_live(&mut self, ctx: &egui::Context) {
-        self.live_running = !self.live_running;
-        self.engine.activate(0);
-        if self.live_running {
-            self.start_capture_stream();
+        if !self.live_running {
+            if !self.start_capture_stream() {
+                return;
+            }
+            self.live_running = true;
+            self.engine.activate(0);
             self.active_tab = ActiveTab::Preview;
             self.status_line = "Escalonamento em tempo real ativo (stream assíncrono)".to_string();
             self.tray_status.update(true, self.overlay_open, "Ativo");
             self.tray_status.notify("rscaling", "Escalonamento ativado");
         } else {
+            self.live_running = false;
+            self.engine.activate(0);
             self.capture_stream = None;
             self.pending_lsfg_ts.clear();
             self.fullscreen_overlay = false;
@@ -320,42 +326,53 @@ impl RscalingApp {
         let Some(rx) = &self.dialog_rx else {
             return;
         };
-        if let Ok(result) = rx.try_recv() {
-            self.dialog_rx = None;
-            match result {
-                DialogResult::OpenedImage(path) => match RgbaFrame::load_image(&path) {
-                    Ok(img) => {
-                        let outs = self.engine.process_frame(CapturedFrame {
-                            frame: img,
-                            timestamp_s: 0.0,
-                        });
-                        if let Some(last) = outs.last() {
-                            self.last_output_size = (last.width, last.height);
-                            self.last_cpu_frame = Some(last.clone());
-                            self.upload_preview(ctx, last);
-                            self.preview_source = PreviewSource::CpuImage;
-                            self.status_line = format!("Escalado {}", path.display());
+        match rx.try_recv() {
+            Ok(result) => {
+                self.dialog_rx = None;
+                match result {
+                    DialogResult::OpenedImage(path) => match RgbaFrame::load_image(&path) {
+                        Ok(img) => {
+                            let outs = self.engine.process_frame(CapturedFrame {
+                                frame: img,
+                                timestamp_s: 0.0,
+                            });
+                            if let Some(last) = outs.last() {
+                                self.last_output_size = (last.width, last.height);
+                                self.last_cpu_frame = Some(last.clone());
+                                self.upload_preview(ctx, last);
+                                self.preview_source = PreviewSource::CpuImage;
+                                self.status_line = format!("Escalado {}", path.display());
+                            }
                         }
-                    }
-                    Err(e) => self.status_line = format!("Erro ao abrir imagem: {e}"),
-                },
-                DialogResult::SavedImage(res) => match res {
-                    Ok(p) => self.status_line = format!("Salvo em {}", p.display()),
-                    Err(e) => self.status_line = format!("Erro ao salvar imagem: {e}"),
-                },
+                        Err(e) => self.status_line = format!("Erro ao abrir imagem: {e}"),
+                    },
+                    DialogResult::SavedImage(res) => match res {
+                        Ok(p) => self.status_line = format!("Salvo em {}", p.display()),
+                        Err(e) => self.status_line = format!("Erro ao salvar imagem: {e}"),
+                    },
+                }
             }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.dialog_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
         }
     }
 
     fn poll_autoscale(&mut self, ctx: &egui::Context) {
-        if self.live_running || self.last_autoscale_check.elapsed() < Duration::from_millis(750) {
+        if self.live_running {
             return;
         }
-        self.last_autoscale_check = Instant::now();
         let has_autoscale = self.store.profiles.iter().any(|p| p.auto_scale);
         if !has_autoscale {
             return;
         }
+        // Keep polling while idle in background when an auto-scale profile is enabled.
+        ctx.request_repaint_after(Duration::from_millis(750));
+        if self.last_autoscale_check.elapsed() < Duration::from_millis(750) {
+            return;
+        }
+        self.last_autoscale_check = Instant::now();
         let Some(active) = linux_capture::active_window() else {
             return;
         };
@@ -390,6 +407,12 @@ impl RscalingApp {
             self.engine
                 .apply_settings(self.store.active().to_settings());
             self.use_synthetic = false;
+            self.use_pipewire_node = false;
+            if let Some(existing) = self.windows.iter_mut().find(|w| w.id == active.id) {
+                *existing = active.clone();
+            } else {
+                self.windows.push(active.clone());
+            }
             self.selected_window_id = Some(active.id);
             self.toggle_live(ctx);
         }
@@ -426,6 +449,9 @@ impl RscalingApp {
 
         let cap_frame = if let Some(stream) = &self.capture_stream {
             stream.try_take_latest()
+        } else if self.use_pipewire_node {
+            // Never fall back to blocking grim/X11 capture when PipeWire Node ID mode is selected.
+            return;
         } else {
             let frame_res = if self.use_synthetic {
                 Ok(RgbaFrame::synthetic_scene(320, 180, 0))
@@ -457,12 +483,15 @@ impl RscalingApp {
         );
         let in_w = cropped.width as u32;
         let in_h = cropped.height as u32;
-        let out_w = ((cropped.width as f32 * self.engine.settings.scale_factor.max(0.1)).round()
-            as u32)
-            .max(1);
-        let out_h = ((cropped.height as f32 * self.engine.settings.scale_factor.max(0.1)).round()
-            as u32)
-            .max(1);
+        let (out_w, out_h) = if self.engine.settings.scaling_type == ScalingType::Off {
+            (in_w.max(1), in_h.max(1))
+        } else {
+            let f = self.engine.settings.scale_factor.max(0.1);
+            (
+                ((cropped.width as f32 * f).round() as u32).max(1),
+                ((cropped.height as f32 * f).round() as u32).max(1),
+            )
+        };
 
         if self.engine.use_gpu
             && let (Some(gpu), Some(rs)) = (&self.zero_copy_gpu, eframe_frame.wgpu_render_state())
@@ -503,18 +532,24 @@ impl RscalingApp {
                     ui_rate: self.engine.config.lsfg.ui_detection_rate,
                     ui_threshold: self.engine.config.lsfg.ui_detection_threshold,
                 };
-                gpu.ingest_frame(target, &cropped, &lsfg_cfg);
+                if !gpu.ingest_frame(target, &cropped, &lsfg_cfg) {
+                    return;
+                }
 
-                // Compute scheduled LSFG fractions honoring Fixed/Adaptive, multiplier, and threshold.
-                let mut sched = LsfgGenerator::new(
-                    self.engine.settings.frame_gen_version,
-                    self.engine.settings.lsfg_mode,
-                    self.engine.config.lsfg.clone(),
-                );
-                sched.multiplier = self.engine.settings.lsfg_multiplier;
-                sched.target_fps = self.engine.settings.lsfg_target_fps;
-                let base_fps = self.live_frametimes.fps();
-                let ts = sched.schedule_fractions(base_fps);
+                // Queue intermediate fractions only once optical flow is ready (avoids duplicating frame 0).
+                let ts = if target.flow_ready {
+                    let mut sched = LsfgGenerator::new(
+                        self.engine.settings.frame_gen_version,
+                        self.engine.settings.lsfg_mode,
+                        self.engine.config.lsfg.clone(),
+                    );
+                    sched.multiplier = self.engine.settings.lsfg_multiplier;
+                    sched.target_fps = self.engine.settings.lsfg_target_fps;
+                    let base_fps = self.live_frametimes.fps();
+                    sched.schedule_fractions(base_fps)
+                } else {
+                    Vec::new()
+                };
 
                 self.pending_lsfg_ts.clear();
                 for frac in &ts {
@@ -570,7 +605,8 @@ impl RscalingApp {
     }
 
     pub(crate) fn paint_fps_badge(&self, ui: &egui::Ui, origin: Pos2) {
-        if !self.engine.settings.show_fps {
+        // CPU frames already bake `draw_fps_overlay` into pixels; only draw egui badge on GPU zero-readback.
+        if !self.engine.settings.show_fps || self.preview_source != PreviewSource::ZeroCopyGpu {
             return;
         }
         let cfg = &self.engine.config.fps_counter;
@@ -606,8 +642,9 @@ impl RscalingApp {
         painter.text(pos, Align2::LEFT_TOP, text, FontId::monospace(size), color);
     }
 
-    pub(crate) fn start_open_image_dialog(&mut self) {
+    pub(crate) fn start_open_image_dialog(&mut self, ctx: &egui::Context) {
         let (tx, rx) = mpsc::sync_channel(1);
+        let wake_ctx = ctx.clone();
         self.dialog_rx = Some(rx);
         std::thread::spawn(move || {
             if let Some(p) = crate::desktop::pick_open_image()
@@ -615,17 +652,23 @@ impl RscalingApp {
             {
                 eprintln!("open dialog result dropped: {e}");
             }
+            wake_ctx.request_repaint();
         });
     }
 
-    pub(crate) fn start_save_image_dialog(&mut self) {
-        let Some(frame) = self.last_cpu_frame.clone() else {
+    pub(crate) fn start_save_image_dialog(&mut self, ctx: &egui::Context) {
+        if self.preview_source != PreviewSource::CpuImage {
             self.status_line =
-                "Nenhum frame CPU disponível para salvar (use 'Abrir imagem...' ou modo CPU)"
+                "Salvar imagem requer um frame em CPU (use 'Abrir imagem...' ou desative GPU Zero-Readback)"
                     .to_string();
+            return;
+        }
+        let Some(frame) = self.last_cpu_frame.clone() else {
+            self.status_line = "Nenhum frame CPU disponível para salvar".to_string();
             return;
         };
         let (tx, rx) = mpsc::sync_channel(1);
+        let wake_ctx = ctx.clone();
         self.dialog_rx = Some(rx);
         std::thread::spawn(move || {
             if let Some(p) = crate::desktop::pick_save_image() {
@@ -634,6 +677,7 @@ impl RscalingApp {
                     eprintln!("save dialog result dropped: {e}");
                 }
             }
+            wake_ctx.request_repaint();
         });
     }
 

@@ -101,6 +101,7 @@ show_captured = 1\n";
 
         // Malformed PPM checks
         assert!(RgbaFrame::from_ppm_bytes(b"P3\n1 1\n255\n").is_err());
+        assert!(RgbaFrame::from_ppm_bytes(b"P6\n0 10\n255\n").is_err());
         assert!(RgbaFrame::from_ppm_bytes(b"P6\n10 10\n255\nshort").is_err());
         assert!(RgbaFrame::from_ppm_bytes(b"P6\n999999999999 999999999999\n255\n").is_err());
         // 0x0 frame must not panic on get_rgba
@@ -488,5 +489,20 @@ show_captured = 1\n";
         tray.update(true, false, "Active");
         assert!(tray.active);
         assert_eq!(tray.last_message, "Active");
+    }
+
+    #[test]
+    fn engine_apply_config_propagates_lsfg_and_capture_settings() {
+        let mut engine = LosslessEngine::default();
+        let mut cfg = Config::default();
+        cfg.lsfg.ui_detection_rate = 4;
+        cfg.lsfg.ui_detection_threshold = 0.8;
+        cfg.lsfg.base_framerate_threshold = 24.0;
+        cfg.capture.frametime_buffer_size = 30;
+        engine.apply_config(cfg.clone());
+        assert_eq!(engine.config, cfg);
+        assert_eq!(engine.lsfg_config().ui_detection_rate, 4);
+        assert!((engine.lsfg_config().ui_detection_threshold - 0.8).abs() < 1e-6);
+        assert!((engine.lsfg_config().base_framerate_threshold - 24.0).abs() < 1e-6);
     }
 }

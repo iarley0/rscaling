@@ -118,6 +118,17 @@ impl LosslessEngine {
         self.emit("UnInit");
     }
 
+    /// Update runtime `config.ini` values across engine, LSFG, frametime buffer, and frame queue.
+    pub fn apply_config(&mut self, config: Config) {
+        self.frametimes = FrametimeBuffer::from_config(&config.capture);
+        self.queue = FrameQueue::new(
+            self.settings.queue_target.max(1) as usize + 2,
+            config.capture.queue_draining_momentum,
+        );
+        self.lsfg.ini = config.lsfg.clone();
+        self.config = config;
+    }
+
     /// Mirrors `ApplySettings`.
     pub fn apply_settings(&mut self, settings: Settings) {
         self.settings = settings.clone();
@@ -322,6 +333,10 @@ impl LosslessEngine {
 
     pub fn base_fps(&self) -> f64 {
         self.frametimes.fps()
+    }
+
+    pub fn lsfg_config(&self) -> &crate::config::LsfgIniConfig {
+        &self.lsfg.ini
     }
 
     fn emit(&self, msg: &str) {

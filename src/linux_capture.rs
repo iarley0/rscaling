@@ -253,7 +253,15 @@ fn capture_grim_fullscreen() -> Result<RgbaFrame, String> {
 }
 
 fn capture_grim_region(x: i32, y: i32, width: u32, height: u32) -> Result<RgbaFrame, String> {
-    let geom = format!("{x},{y} {width}x{height}");
+    let cx = x.max(0);
+    let cy = y.max(0);
+    let cw = width
+        .saturating_sub(x.saturating_neg().max(0) as u32)
+        .max(1);
+    let ch = height
+        .saturating_sub(y.saturating_neg().max(0) as u32)
+        .max(1);
+    let geom = format!("{cx},{cy} {cw}x{ch}");
     let out = Command::new("grim")
         .args(["-t", "ppm", "-g", &geom, "-"])
         .output()

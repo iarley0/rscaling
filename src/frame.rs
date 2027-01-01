@@ -180,6 +180,9 @@ impl RgbaFrame {
         let height: usize = next_token(bytes, &mut idx)?
             .parse()
             .map_err(|_| "invalid PPM height".to_string())?;
+        if width == 0 || height == 0 {
+            return Err("invalid PPM dimensions (zero width or height)".to_string());
+        }
         let maxval: usize = next_token(bytes, &mut idx)?
             .parse()
             .map_err(|_| "invalid PPM maxval".to_string())?;

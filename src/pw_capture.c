@@ -58,28 +58,26 @@ static void on_process(void *userdata) {
     int32_t raw_stride = buf->datas[0].chunk->stride;
     uint32_t offset = buf->datas[0].chunk->offset;
     uint32_t chunk_size = buf->datas[0].chunk->size;
+    int32_t chunk_flags = buf->datas[0].chunk->flags;
     uint32_t maxsize = buf->datas[0].maxsize;
 
     if (w == 0 || h == 0 || w > RSCALING_PW_MAX_DIM || h > RSCALING_PW_MAX_DIM ||
-        raw_stride <= 0) {
+        raw_stride <= 0 || chunk_size == 0 || (chunk_flags & SPA_CHUNK_FLAG_CORRUPTED) != 0) {
         pw_stream_queue_buffer(cap->stream, b);
         return;
     }
 
     size_t row_bytes = (size_t)w * 4u;
     size_t stride = (size_t)raw_stride;
-    if (stride < row_bytes) {
+    if (stride < row_bytes || stride > (size_t)maxsize) {
         pw_stream_queue_buffer(cap->stream, b);
         return;
     }
 
-    size_t required_span = (size_t)(h - 1u) * stride + row_bytes;
-    if ((size_t)offset > (size_t)maxsize ||
-        required_span > (size_t)maxsize - (size_t)offset) {
-        pw_stream_queue_buffer(cap->stream, b);
-        return;
-    }
-    if (chunk_size > 0 && required_span > (size_t)chunk_size) {
+    uint64_t required_span = (uint64_t)(h - 1u) * (uint64_t)stride + (uint64_t)row_bytes;
+    if ((uint64_t)offset > (uint64_t)maxsize ||
+        required_span > (uint64_t)maxsize - (uint64_t)offset ||
+        required_span > (uint64_t)chunk_size) {
         pw_stream_queue_buffer(cap->stream, b);
         return;
     }

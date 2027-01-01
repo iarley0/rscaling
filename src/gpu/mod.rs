@@ -327,6 +327,11 @@ impl GpuContext {
             });
 
         let use_interp = lsfg.enabled && target.flow_ready && lsfg.t > 0.001 && lsfg.t < 0.999;
+        let ui_mask_ref = if lsfg.ui_rate > 0 {
+            Some(&target.ui_mask_buf)
+        } else {
+            None
+        };
         let scale_in_buf = if use_interp {
             self.encode_lsfg_synth(
                 &mut encoder,
@@ -337,7 +342,7 @@ impl GpuContext {
                 &target.lsfg.flow_mips[0],
                 target.lsfg.grids[0],
                 target.lsfg.dims[0].2,
-                Some(&target.ui_mask_buf),
+                ui_mask_ref,
                 lsfg.ui_threshold,
                 lsfg.t,
                 &target.lsfg.out_buf,
@@ -436,6 +441,9 @@ impl GpuContext {
         if scale.algo == ScalingType::Off {
             return Ok(src.clone());
         }
+        if src.width == 0 || src.height == 0 {
+            return Err("cannot GPU-scale an empty 0x0 frame".to_string());
+        }
         let iw = src.width as u32;
         let ih = src.height as u32;
         let ow = out_w.max(1) as u32;
@@ -530,6 +538,9 @@ impl GpuContext {
                 prev.width, prev.height, curr.width, curr.height
             ));
         }
+        if prev.width == 0 || prev.height == 0 {
+            return Err("cannot run GPU LSFG on an empty 0x0 frame".to_string());
+        }
         let w = prev.width as u32;
         let h = prev.height as u32;
         let byte_len = (u64::from(w) * u64::from(h) * 4) as usize;
@@ -596,6 +607,9 @@ impl GpuContext {
                 "LSFG synthesize dimension mismatch: prev {}x{} vs curr {}x{}",
                 prev.width, prev.height, curr.width, curr.height
             ));
+        }
+        if prev.width == 0 || prev.height == 0 {
+            return Err("cannot synthesize GPU LSFG on an empty 0x0 frame".to_string());
         }
         let w = prev.width as u32;
         let h = prev.height as u32;

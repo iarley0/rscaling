@@ -184,7 +184,7 @@ fn capture_thread_main(source: CaptureSource, run_flag: &AtomicBool, shared: &Mu
                 if let Ok(mut guard) = shared.lock() {
                     guard.last_error = Some(e);
                 }
-                None
+                return;
             }
         },
         _ => None,
