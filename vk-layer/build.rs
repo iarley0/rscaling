@@ -23,23 +23,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let status = Command::new("glslangValidator")
             .arg("-V")
             .arg("--target-env")
-            .arg("vulkan1.1")
+            .arg("vulkan1.0")
             .arg("-o")
             .arg(&dst)
             .arg(&src)
-            .status()?;
+            .status()
+            .map_err(|e| {
+                format!("failed to execute glslangValidator (install the `glslang` package): {e}")
+            })?;
         if !status.success() {
             return Err(format!("glslangValidator failed for {name}").into());
         }
 
-        if let Ok(st) = Command::new("spirv-val")
+        match Command::new("spirv-val")
             .arg("--target-env")
-            .arg("vulkan1.1")
+            .arg("vulkan1.0")
             .arg(&dst)
             .status()
-            && !st.success()
         {
-            return Err(format!("spirv-val rejected compiled {spv_name}").into());
+            Ok(st) if !st.success() => {
+                return Err(format!("spirv-val rejected compiled {spv_name}").into());
+            }
+            Ok(_) => {}
+            Err(_) => {
+                println!(
+                    "cargo:warning=spirv-val not found; skipping SPIR-V validation for {spv_name}"
+                );
+            }
         }
     }
     Ok(())

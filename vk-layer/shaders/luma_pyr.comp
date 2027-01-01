@@ -11,10 +11,13 @@ layout(push_constant) uniform Params {
 
 layout(set = 0, binding = 0) uniform sampler2D src_rgba;
 layout(set = 0, binding = 1) uniform sampler2D src_luma;
-layout(set = 0, binding = 2, r16f) uniform writeonly image2D dst_luma;
+// Vulkan 1.0 core-mandatory rgba16f (zero StorageImageExtendedFormats capability required).
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D dst_luma;
 
 float to_luma(vec3 c) {
-    return dot(c, vec3(0.299, 0.587, 0.114));
+    // Reinhard-compress HDR highlights gently so optical flow stays numerically balanced above 1.0
+    vec3 mapped = max(c, vec3(0.0)) / (vec3(1.0) + max(c, vec3(0.0)));
+    return dot(mapped, vec3(0.299, 0.587, 0.114));
 }
 
 void main() {
@@ -27,7 +30,6 @@ void main() {
     vec2 uv = (vec2(gid) + vec2(0.5)) * inv_out;
 
     if (pc.from_rgba != 0u) {
-        // 4-tap rotated box filter mapped cleanly across the full swapchain extent for any flow_scale
         vec2 half_px = 0.25 * inv_out;
         vec3 c0 = texture(src_rgba, uv + vec2(-half_px.x, -half_px.y)).rgb;
         vec3 c1 = texture(src_rgba, uv + vec2( half_px.x, -half_px.y)).rgb;

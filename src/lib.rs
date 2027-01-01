@@ -508,10 +508,30 @@ show_captured = 1\n";
     }
 
     #[test]
-    fn vk_layer_manifest_and_status_are_valid() {
-        let json = vk_layer::manifest_json(std::path::Path::new("/tmp/librscaling_vk_layer.so"));
+    fn vk_layer_manifest_and_atomic_install_round_trip() {
+        let json = vk_layer::manifest_json(std::path::Path::new("./librscaling_vk_layer.so"));
+        assert!(json.contains("\"file_format_version\": \"1.1.2\""));
         assert!(json.contains("VK_LAYER_RSCALING_framegen"));
         assert!(json.contains("ENABLE_RSCALING"));
+        assert!(json.contains("\"library_path\": \"./librscaling_vk_layer.so\""));
         assert!(vk_layer::status().is_ok());
+
+        let tmp = std::env::temp_dir().join(format!("rscaling_vk_test_{}", std::process::id()));
+        let fake_so = tmp.join("src_fake.so");
+        let layer_dir = tmp.join("implicit_layer.d");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(&fake_so, b"ELF_FAKE_LAYER").unwrap();
+
+        let msg = vk_layer::install_into(&layer_dir, &fake_so).expect("atomic install");
+        assert!(msg.contains("VK_ADD_IMPLICIT_LAYER_PATH"));
+        let st = vk_layer::status_in(&layer_dir);
+        assert!(st.is_installed());
+        let written_json = std::fs::read_to_string(&st.manifest_path).unwrap();
+        assert!(written_json.contains("\"library_path\": \"./librscaling_vk_layer.so\""));
+
+        let rm_msg = vk_layer::uninstall_from(&layer_dir).expect("uninstall");
+        assert!(rm_msg.contains("Removed"));
+        assert!(!vk_layer::status_in(&layer_dir).is_installed());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

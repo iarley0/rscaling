@@ -40,7 +40,8 @@ pub(crate) struct FlowSmoothPush {
 pub(crate) struct UiMaskPush {
     pub w: u32,
     pub h: u32,
-    pub alpha: f32,
+    pub alpha_static: f32,
+    pub alpha_move: f32,
     pub diff_thresh: f32,
 }
 
@@ -98,12 +99,15 @@ impl GpuImage {
             .map_err(|e| format!("vkCreateImage failed: {e:?}"))?;
         // SAFETY: `image` was just created on `dev`.
         let reqs = unsafe { dev.get_image_memory_requirements(image) };
-        let mem_type = find_memory_type(
+        let Some(mem_type) = find_memory_type(
             mem_props,
             reqs.memory_type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )
-        .ok_or_else(|| "no DEVICE_LOCAL Vulkan memory type found".to_string())?;
+        ) else {
+            // SAFETY: destroy created image before returning error to prevent leak.
+            unsafe { dev.destroy_image(image, None) };
+            return Err("no DEVICE_LOCAL Vulkan memory type found".to_string());
+        };
 
         let alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(reqs.size)
@@ -156,7 +160,7 @@ impl GpuImage {
     }
 
     pub fn destroy(&self, dev: &ash::Device) {
-        // SAFETY: caller ensures GPU is idle before destroying owned resources.
+        // SAFETY: caller ensures GPU is idle for all submissions referencing this image.
         unsafe {
             dev.destroy_image_view(self.view, None);
             dev.destroy_image(self.image, None);
@@ -181,7 +185,7 @@ impl ComputeKernel {
     ) -> Result<Self, String> {
         let words = spv_bytes_to_u32(spv_bytes)?;
         let mod_info = vk::ShaderModuleCreateInfo::default().code(&words);
-        // SAFETY: `words` is valid SPIR-V verified at build time by `spirv-val`.
+        // SAFETY: `words` is valid SPIR-V 1.0 verified at build time by `spirv-val`.
         let module = unsafe { dev.create_shader_module(&mod_info, None) }
             .map_err(|e| format!("vkCreateShaderModule failed: {e:?}"))?;
 
@@ -243,7 +247,7 @@ impl ComputeKernel {
     }
 
     pub fn destroy(&self, dev: &ash::Device) {
-        // SAFETY: caller ensures GPU is idle before destroying pipeline resources.
+        // SAFETY: caller ensures GPU is idle for all submissions referencing this kernel.
         unsafe {
             dev.destroy_pipeline(self.pipeline, None);
             dev.destroy_pipeline_layout(self.layout, None);
@@ -509,9 +513,10 @@ pub(crate) fn dispatch_kernel(
     }
 }
 
+/// Full compute memory barrier covering both RAW and WAR hazards across passes/frames.
 pub(crate) fn compute_barrier(dev: &ash::Device, cb: vk::CommandBuffer) {
     let b = [vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+        .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
         .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
     // SAFETY: valid command buffer in recording state.
     unsafe {
@@ -560,7 +565,7 @@ pub(crate) fn barrier_img(
             base_array_layer: 0,
             layer_count: 1,
         })
-        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
         .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
     // SAFETY: valid command buffer and image handle.
     unsafe {
@@ -574,6 +579,31 @@ pub(crate) fn barrier_img(
             &b,
         );
     }
+}
+
+pub(crate) fn clear_to_zero(dev: &ash::Device, cb: vk::CommandBuffer, img: &mut GpuImage) {
+    barrier_gpu(dev, cb, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+    let clear = vk::ClearColorValue {
+        float32: [0.0, 0.0, 0.0, 1.0],
+    };
+    let range = [vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    }];
+    // SAFETY: `img` is in `TRANSFER_DST_OPTIMAL`.
+    unsafe {
+        dev.cmd_clear_color_image(
+            cb,
+            img.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &clear,
+            &range,
+        );
+    }
+    barrier_gpu(dev, cb, img, vk::ImageLayout::GENERAL);
 }
 
 pub(crate) fn color_subresource() -> vk::ImageSubresourceLayers {

@@ -311,6 +311,7 @@ fn spirv_framegen_pipeline_synthesizes_midpoint_on_vulkan_gpu() {
             height: h,
         },
         vec![src_img, dst_img],
+        vk::PresentModeKHR::FIFO,
         &cfg,
     )
     .expect("init SwapchainFrameGen");
@@ -404,24 +405,39 @@ fn spirv_framegen_pipeline_synthesizes_midpoint_on_vulkan_gpu() {
         dev.unmap_memory(stg_mem);
     }
 
+    // Strict motion-compensation checks (a naive 50/50 zero-flow blend yields R~113 at x=33 and R~104 at x=27, failing BOTH!):
     let center_idx = ((32 * w + 42) * 4) as usize;
     let bg_idx = ((8 * w + 8) * 4) as usize;
     let mid_left_idx = ((32 * w + 33) * 4) as usize;
+    let trail_idx = ((32 * w + 27) * 4) as usize;
     assert!(
-        out[center_idx] > 150 && out[center_idx + 2] > 150,
-        "expected bright synthesized box center, got {:?}",
+        out[center_idx] > 165 && out[center_idx + 2] > 180,
+        "expected bright synthesized box center at x=42, got {:?}",
         &out[center_idx..center_idx + 4]
     );
     assert!(
-        out[mid_left_idx] > 110,
-        "expected interpolated motion energy at x=33, got {:?}",
+        out[mid_left_idx] > 160,
+        "expected motion-warped bright pixel at x=33 (>160 vs naive blend ~113), got {:?}",
         &out[mid_left_idx..mid_left_idx + 4]
+    );
+    assert!(
+        out[trail_idx] < 60,
+        "expected uncovered dark trailing background at x=27 (<60 vs naive blend ~104), got {:?}",
+        &out[trail_idx..trail_idx + 4]
     );
     assert!(
         out[bg_idx] < 50 && out[bg_idx + 1] < 50,
         "expected dark background, got {:?}",
         &out[bg_idx..bg_idx + 4]
     );
+
+    // Run a 3rd frame (`box_x = 48`) to verify the second ping-pong bank (`curr_bank = 0`) end-to-end.
+    let f2 = paint_moving_box(w, h, 48);
+    upload_as_present_src(&f2);
+    fg.run_offscreen_frame(&dev, queue, src_img, dst_img, 0.5, &cfg)
+        .expect("run frame 2");
+    assert_eq!(fg.frame_count, 3);
+    assert_eq!(fg.gen_count, 2);
 
     fg.destroy(&dev);
     // SAFETY: `fg.destroy` waited for device idle; freeing all test Vulkan handles in reverse order.

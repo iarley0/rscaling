@@ -13,21 +13,27 @@ layout(push_constant) uniform Params {
 layout(set = 0, binding = 0) uniform sampler2D prev_luma;
 layout(set = 0, binding = 1) uniform sampler2D curr_luma;
 layout(set = 0, binding = 2) uniform sampler2D coarse_flow;
-layout(set = 0, binding = 3, rg16f) uniform writeonly image2D out_flow;
+// Vulkan 1.0 core-mandatory rgba16f (zero StorageImageExtendedFormats capability required).
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D out_flow;
 
 // Dense sub-pixel pyramid Lucas-Kanade optical flow (5x5 window with Tikhonov regularization).
+// Anchored in `prev_luma` coordinates: I_curr(p + flow) ~= I_prev(p).
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= pc.w || gid.y >= pc.h) {
         return;
     }
 
-    vec2 inv_size = vec2(1.0 / float(pc.w), 1.0 / float(pc.h));
+    vec2 inv_size = vec2(1.0 / float(max(pc.w, 1u)), 1.0 / float(max(pc.h, 1u)));
     vec2 uv = (vec2(gid) + vec2(0.5)) * inv_size;
 
     vec2 flow = vec2(0.0);
     if (pc.use_coarse != 0u) {
-        flow = texture(coarse_flow, uv).xy * 2.0;
+        vec2 scale_ratio = vec2(
+            float(pc.w) / float(max(pc.coarse_w, 1u)),
+            float(pc.h) / float(max(pc.coarse_h, 1u))
+        );
+        flow = texture(coarse_flow, uv).xy * scale_ratio;
     }
 
     uint n_iters = clamp(pc.iters, 1u, 4u);

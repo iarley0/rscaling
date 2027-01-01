@@ -582,18 +582,20 @@ impl RscalingApp {
                     }
                     Err(e) => self.status_line = format!("Erro Vulkan Layer: {e}"),
                 }
+                self.vk_layer_status = crate::vk_layer::status();
             }
             if ui.button("Remover Vulkan Layer").clicked() {
                 match crate::vk_layer::uninstall() {
                     Ok(msg) => self.status_line = msg.replace('\n', " "),
                     Err(e) => self.status_line = format!("Erro: {e}"),
                 }
+                self.vk_layer_status = crate::vk_layer::status();
             }
         });
         ui.separator();
 
         ui.heading("Vulkan Implicit Layer (estilo lsfg-vk)");
-        match crate::vk_layer::status() {
+        match &self.vk_layer_status {
             Ok(st) => {
                 ui.label(format!(
                     "• Status: {} | Manifesto: {}",
@@ -605,7 +607,10 @@ impl RscalingApp {
                     st.manifest_path.display()
                 ));
                 ui.label("• Steam: ENABLE_RSCALING=1 RSCALING_MULTIPLIER=2 %command%");
-                ui.label("• Sober (Flatpak): flatpak run --filesystem=xdg-data/vulkan:ro --env=ENABLE_RSCALING=1 --env=RSCALING_MULTIPLIER=2 org.vinegarhq.Sober");
+                ui.label(format!(
+                    "• Sober (Flatpak): {}",
+                    crate::vk_layer::flatpak_sober_command()
+                ));
             }
             Err(e) => {
                 ui.label(format!("• Erro ao consultar layer: {e}"));

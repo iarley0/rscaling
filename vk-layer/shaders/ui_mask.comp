@@ -4,13 +4,20 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(push_constant) uniform Params {
     uint w;
     uint h;
-    float alpha;
+    float alpha_static;
+    float alpha_move;
     float diff_thresh;
 } pc;
 
-layout(set = 0, binding = 0, rgba8) uniform readonly image2D prev_img;
-layout(set = 0, binding = 1, rgba8) uniform readonly image2D curr_img;
-layout(set = 0, binding = 2, r16f) uniform image2D ui_mask;
+// Vulkan 1.0 core-mandatory rgba16f (zero StorageImageExtendedFormats capability required).
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D prev_img;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D curr_img;
+layout(set = 0, binding = 2, rgba16f) uniform image2D ui_mask;
+
+vec3 tonemap(vec3 c) {
+    vec3 p = max(c, vec3(0.0));
+    return p / (vec3(1.0) + p);
+}
 
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
@@ -18,11 +25,14 @@ void main() {
         return;
     }
     ivec2 p = ivec2(gid);
-    vec3 a = imageLoad(prev_img, p).rgb;
-    vec3 b = imageLoad(curr_img, p).rgb;
+    vec3 a = tonemap(imageLoad(prev_img, p).rgb);
+    vec3 b = tonemap(imageLoad(curr_img, p).rgb);
     float d = (abs(a.r - b.r) + abs(a.g - b.g) + abs(a.b - b.b)) / 3.0;
     float is_static = d < pc.diff_thresh ? 1.0 : 0.0;
     float prev_m = imageLoad(ui_mask, p).r;
-    float next_m = mix(prev_m, is_static, pc.alpha);
+    // Asymmetric EMA: slow attack when static so brief pauses do not freeze the scene,
+    // fast decay when moving so resuming camera motion unlocks immediately.
+    float alpha = is_static > 0.5 ? pc.alpha_static : pc.alpha_move;
+    float next_m = mix(prev_m, is_static, alpha);
     imageStore(ui_mask, p, vec4(next_m, 0.0, 0.0, 1.0));
 }

@@ -219,15 +219,40 @@ fn cmd_vk_layer_status() {
             println!("\nSteam launch option:");
             println!("  ENABLE_RSCALING=1 RSCALING_MULTIPLIER=2 %command%");
             println!("Flatpak Sober launch:");
-            println!(
-                "  flatpak run --filesystem=xdg-data/vulkan:ro --env=ENABLE_RSCALING=1 --env=RSCALING_MULTIPLIER=2 org.vinegarhq.Sober"
-            );
+            println!("  {}", rscaling::vk_layer::flatpak_sober_command());
         }
         Err(e) => {
             eprintln!("error: {e}");
             std::process::exit(1);
         }
     }
+}
+
+fn parse_opt_u32(opts: &[String], flag: &str, default: u32) -> Result<u32, String> {
+    let Some(pos) = opts.iter().position(|a| a == flag) else {
+        return Ok(default);
+    };
+    let val = opts
+        .get(pos + 1)
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    val.parse::<u32>()
+        .map_err(|_| format!("invalid integer for {flag}: '{val}'"))
+}
+
+fn parse_opt_f32(opts: &[String], flag: &str, default: f32) -> Result<f32, String> {
+    let Some(pos) = opts.iter().position(|a| a == flag) else {
+        return Ok(default);
+    };
+    let val = opts
+        .get(pos + 1)
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    let parsed = val
+        .parse::<f32>()
+        .map_err(|_| format!("invalid float for {flag}: '{val}'"))?;
+    if !parsed.is_finite() {
+        return Err(format!("non-finite float for {flag}: '{val}'"));
+    }
+    Ok(parsed)
 }
 
 fn cmd_run(args: &[String]) -> Result<(), String> {
@@ -240,16 +265,23 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let program = cmd_args
         .first()
         .ok_or_else(|| "missing command after `--`".to_string())?;
-    let mult: u32 = flag_value(opts, "--multiplier")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2);
-    let flow_scale: f32 = flag_value(opts, "--flow-scale")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.5);
-    let sharpness: f32 = flag_value(opts, "--sharpness")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.0);
+
+    let mult = parse_opt_u32(opts, "--multiplier", 2)?;
+    if !(1..=8).contains(&mult) {
+        return Err(format!("--multiplier must be between 1 and 8 (got {mult})"));
+    }
+    let flow_scale = parse_opt_f32(opts, "--flow-scale", 0.5)?;
+    let sharpness = parse_opt_f32(opts, "--sharpness", 0.0)?;
     let log = opts.iter().any(|a| a == "--log");
+
+    if let Ok(st) = rscaling::vk_layer::status()
+        && !st.is_installed()
+    {
+        eprintln!(
+            "warning: VK_LAYER_RSCALING_framegen is not installed yet; run `rscaling install-vk-layer` first."
+        );
+    }
+
     let status = rscaling::vk_layer::launch_with_layer(
         program,
         &cmd_args[1..],
