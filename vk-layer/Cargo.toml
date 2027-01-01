@@ -1,9 +1,11 @@
 [package]
 name = "rscaling-vk-layer"
-version = "0.8.0"
+version = "0.8.2"
 edition = "2024"
-description = "Vulkan implicit frame-generation layer (lsfg-vk style) with dense sub-pixel pyramid optical flow in SPIR-V."
+description = "Vulkan implicit frame-generation layer (lsfg-vk style) with dense sub-pixel pyramid optical flow in SPIR-V 1.0."
 license = "MIT"
+repository = "https://github.com/iarley0/rscaling"
+homepage = "https://github.com/iarley0/rscaling"
 
 [lib]
 name = "rscaling_vk_layer"

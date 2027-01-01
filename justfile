@@ -8,11 +8,14 @@ fmt:
 
 check:
   cargo fmt --check
-  cargo clippy --all-targets --all-features -- -D warnings
+  cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
 test:
-  cargo nextest run || cargo test
-  @if [ -f src/lib.rs ] || grep -qE '^\[workspace\]|^\[lib\]' Cargo.toml; then cargo test --doc; fi
+  cargo test --locked --workspace --all-features
+  cargo test --locked --no-default-features
+
+release:
+  cargo build --locked --release --workspace
 
 cov:
   cargo llvm-cov --all-features --workspace
