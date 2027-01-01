@@ -1,10 +1,12 @@
-//! Clean-room WGSL compute shaders for GPU-accelerated scaling and full GPU LSFG frame generation.
+//! Clean-room WGSL compute shaders for GPU-accelerated multi-pass scaling
+//! and 4-level pyramid LSFG frame generation with temporal UI mask.
 
 /// Unified spatial scaling compute shader supporting all algorithms discovered in `FUN_1800109b0`.
 ///
 /// Mode IDs (`params.algo`):
-/// 0 = Off/Copy, 1 = LS1, 2 = FSR (EASU+RCAS single-dispatch), 3 = NIS, 4 = SGSR,
-/// 5 = Bicubic+CAS, 6 = Anime4K, 7 = Nearest, 8 = xBR, 9 = Sharp Bilinear, 10 = Bilinear.
+/// 0 = Off/Copy, 1 = LS1 (pass 1), 2 = FSR EASU (pass 1), 3 = NIS, 4 = SGSR,
+/// 5 = Bicubic+CAS, 6 = Anime4K (upscale base), 7 = Nearest, 8 = xBR,
+/// 9 = Sharp Bilinear, 10 = Bilinear.
 pub const SCALE_CS_WGSL: &str = r#"
 struct ScaleParams {
     in_w: u32,
@@ -22,11 +24,12 @@ struct ScaleParams {
 @group(0) @binding(2) var<storage, read_write> dst_buf: array<u32>;
 
 fn unpack_rgba(p: u32) -> vec4<f32> {
-    let r = f32(p & 0xFFu) / 255.0;
-    let g = f32((p >> 8u) & 0xFFu) / 255.0;
-    let b = f32((p >> 16u) & 0xFFu) / 255.0;
-    let a = f32((p >> 24u) & 0xFFu) / 255.0;
-    return vec4<f32>(r, g, b, a);
+    return vec4<f32>(
+        f32(p & 0xFFu) / 255.0,
+        f32((p >> 8u) & 0xFFu) / 255.0,
+        f32((p >> 16u) & 0xFFu) / 255.0,
+        f32((p >> 24u) & 0xFFu) / 255.0,
+    );
 }
 
 fn pack_rgba(c: vec4<f32>) -> u32 {
@@ -54,11 +57,11 @@ fn sample_bilinear(fx: f32, fy: f32) -> vec3<f32> {
     let y0 = i32(floor(y));
     let tx = x - f32(x0);
     let ty = y - f32(y0);
-    let c00 = load_clamped(x0, y0);
-    let c10 = load_clamped(x0 + 1, y0);
-    let c01 = load_clamped(x0, y0 + 1);
-    let c11 = load_clamped(x0 + 1, y0 + 1);
-    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+    return mix(
+        mix(load_clamped(x0, y0), load_clamped(x0 + 1, y0), tx),
+        mix(load_clamped(x0, y0 + 1), load_clamped(x0 + 1, y0 + 1), tx),
+        ty
+    );
 }
 
 fn cubic_w(x_in: f32) -> f32 {
@@ -102,7 +105,7 @@ fn sample_cas(fx: f32, fy: f32, sharp: f32) -> vec3<f32> {
     return ((n + s + w + e) * wt + c) / (vec3<f32>(1.0) + 4.0 * wt);
 }
 
-fn sample_fsr(fx: f32, fy: f32, sharp: f32) -> vec3<f32> {
+fn sample_easu(fx: f32, fy: f32) -> vec3<f32> {
     let x0 = i32(floor(fx));
     let y0 = i32(floor(fy));
     let lb = luma(load_clamped(x0, y0));
@@ -138,18 +141,7 @@ fn sample_fsr(fx: f32, fy: f32, sharp: f32) -> vec3<f32> {
             }
         }
     }
-    var base = clamp(acc / max(wsum, 1e-5), mn, mx);
-    let n = sample_bilinear(fx, fy - 0.5);
-    let s = sample_bilinear(fx, fy + 0.5);
-    let w = sample_bilinear(fx - 0.5, fy);
-    let e = sample_bilinear(fx + 0.5, fy);
-    let lb2 = luma(n); let ls2 = luma(s); let lw2 = luma(w); let le2 = luma(e); let lc2 = luma(base);
-    let mn_l = min(lc2, min(min(lb2, ls2), min(lw2, le2)));
-    let mx_l = max(lc2, max(max(lb2, ls2), max(lw2, le2)));
-    let headroom = max(min(mn_l, 1.0 - mx_l), 0.0);
-    let lobe_max = 0.18 + 0.30 * clamp(sharp, 0.0, 1.0);
-    let lobe = -clamp(headroom / (mx_l + 1e-4), 0.0, lobe_max);
-    return clamp(((n + s + w + e) * lobe + base) / (1.0 + 4.0 * lobe), vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp(acc / max(wsum, 1e-5), mn, mx);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -165,10 +157,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var color = vec3<f32>(0.0);
     if (params.algo == 7u || params.algo == 0u) {
-        let sx = i32(floor((f32(gid.x) + 0.5) * rx));
-        let sy = i32(floor((f32(gid.y) + 0.5) * ry));
-        color = load_clamped(sx, sy);
-    } else if (params.algo == 10u) {
+        color = load_clamped(i32(floor((f32(gid.x) + 0.5) * rx)), i32(floor((f32(gid.y) + 0.5) * ry)));
+    } else if (params.algo == 10u || params.algo == 6u) {
         color = sample_bilinear(fx, fy);
     } else if (params.algo == 9u) {
         let sx = (f32(gid.x) + 0.5) * rx;
@@ -200,7 +190,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (params.algo == 5u) {
         color = sample_cas(fx, fy, params.sharpness);
     } else if (params.algo == 2u) {
-        color = sample_fsr(fx, fy, params.sharpness);
+        // FSR Pass 1: EASU (followed by dedicated RCAS pass)
+        color = sample_easu(fx, fy);
     } else if (params.algo == 3u) {
         let base = sample_bicubic(fx, fy);
         let x0 = i32(floor(fx));
@@ -214,23 +205,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let neg = sample_bilinear(fx - n.x * 0.75, fy - n.y * 0.75);
         color = base + (base - 0.5 * (pos + neg)) * (params.sharpness * (0.25 + 0.75 * min(mag, 1.0)));
     } else if (params.algo == 1u) {
-        let sh = select(params.sharpness, params.sharpness * 0.65, params.performance != 0u);
-        color = sample_fsr(fx, fy, sh);
-        if (params.performance == 0u) {
-            color = sample_cas(fx, fy, clamp(params.sharpness * 0.7, 0.0, 1.0)) * 0.35 + color * 0.65;
-        }
-    } else if (params.algo == 6u) {
-        let c = sample_bilinear(fx, fy);
-        let x0 = i32(floor(fx));
-        let y0 = i32(floor(fy));
-        let n = load_clamped(x0, y0 - 1);
-        let s = load_clamped(x0, y0 + 1);
-        let w = load_clamped(x0 - 1, y0);
-        let e = load_clamped(x0 + 1, y0);
-        let edge = sqrt(pow(luma(e) - luma(w), 2.0) + pow(luma(s) - luma(n), 2.0));
-        let boost = (0.25 + 0.55 * params.sharpness) * clamp(edge, 0.0, 1.0);
-        let avg = 0.25 * (n + s + w + e);
-        color = clamp(c + (c - avg) * boost, min(c, min(min(n, s), min(w, e))), max(c, max(max(n, s), max(w, e))));
+        // LS1 Pass 1 (followed by RCAS refinement when not in LS1_P mode)
+        color = sample_easu(fx, fy);
     } else {
         let sx = i32(floor((f32(gid.x) + 0.5) * rx));
         let sy = i32(floor((f32(gid.y) + 0.5) * ry));
@@ -258,7 +234,136 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// GPU luma extraction + 2x pyramid downsample shader (mirrors LSFG4 `OutputMip0..3`).
+/// Dedicated RCAS (Robust Contrast Adaptive Sharpening) pass for FSR and LS1 multi-pass pipelines.
+pub const FSR_RCAS_CS_WGSL: &str = r#"
+struct PostParams {
+    w: u32,
+    h: u32,
+    sharpness: f32,
+    strength: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: PostParams;
+@group(0) @binding(1) var<storage, read> src_buf: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst_buf: array<u32>;
+
+fn unpack_rgb(p: u32) -> vec3<f32> {
+    return vec3<f32>(
+        f32(p & 0xFFu) / 255.0,
+        f32((p >> 8u) & 0xFFu) / 255.0,
+        f32((p >> 16u) & 0xFFu) / 255.0,
+    );
+}
+
+fn pack_rgba(c: vec3<f32>) -> u32 {
+    let r = u32(clamp(c.r, 0.0, 1.0) * 255.0 + 0.5);
+    let g = u32(clamp(c.g, 0.0, 1.0) * 255.0 + 0.5);
+    let b = u32(clamp(c.b, 0.0, 1.0) * 255.0 + 0.5);
+    return r | (g << 8u) | (b << 16u) | 0xFF000000u;
+}
+
+fn load_rgb(x: i32, y: i32) -> vec3<f32> {
+    let cx = u32(clamp(x, 0, i32(params.w) - 1));
+    let cy = u32(clamp(y, 0, i32(params.h) - 1));
+    return unpack_rgb(src_buf[cy * params.w + cx]);
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.w || gid.y >= params.h) {
+        return;
+    }
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let e = load_rgb(xi, yi);
+    let b = load_rgb(xi, yi - 1);
+    let h = load_rgb(xi, yi + 1);
+    let d = load_rgb(xi - 1, yi);
+    let f = load_rgb(xi + 1, yi);
+
+    let mn_l = min(luma(e), min(min(luma(b), luma(h)), min(luma(d), luma(f))));
+    let mx_l = max(luma(e), max(max(luma(b), luma(h)), max(luma(d), luma(f))));
+    let headroom = max(min(mn_l, 1.0 - mx_l), 0.0);
+    let lobe_max = (0.18 + 0.30 * clamp(params.sharpness, 0.0, 1.0)) * params.strength;
+    let lobe = -clamp(headroom / (mx_l + 1e-4), 0.0, lobe_max);
+    let out = ((b + d + f + h) * lobe + e) / (1.0 + 4.0 * lobe);
+    dst_buf[gid.y * params.w + gid.x] = pack_rgba(out);
+}
+"#;
+
+/// Multi-pass Anime4K gradient push-pull line enhancer shader (dispatched 1..=5 times for S/M/L/VL/UL).
+pub const ANIME4K_PASS_CS_WGSL: &str = r#"
+struct PostParams {
+    w: u32,
+    h: u32,
+    sharpness: f32,
+    strength: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: PostParams;
+@group(0) @binding(1) var<storage, read> src_buf: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst_buf: array<u32>;
+
+fn unpack_rgb(p: u32) -> vec3<f32> {
+    return vec3<f32>(
+        f32(p & 0xFFu) / 255.0,
+        f32((p >> 8u) & 0xFFu) / 255.0,
+        f32((p >> 16u) & 0xFFu) / 255.0,
+    );
+}
+
+fn pack_rgba(c: vec3<f32>) -> u32 {
+    let r = u32(clamp(c.r, 0.0, 1.0) * 255.0 + 0.5);
+    let g = u32(clamp(c.g, 0.0, 1.0) * 255.0 + 0.5);
+    let b = u32(clamp(c.b, 0.0, 1.0) * 255.0 + 0.5);
+    return r | (g << 8u) | (b << 16u) | 0xFF000000u;
+}
+
+fn load_rgb(x: i32, y: i32) -> vec3<f32> {
+    let cx = u32(clamp(x, 0, i32(params.w) - 1));
+    let cy = u32(clamp(y, 0, i32(params.h) - 1));
+    return unpack_rgb(src_buf[cy * params.w + cx]);
+}
+
+fn grad_at(x: i32, y: i32) -> f32 {
+    let l = dot(load_rgb(x - 1, y), vec3<f32>(0.299, 0.587, 0.114));
+    let r = dot(load_rgb(x + 1, y), vec3<f32>(0.299, 0.587, 0.114));
+    let u = dot(load_rgb(x, y - 1), vec3<f32>(0.299, 0.587, 0.114));
+    let d = dot(load_rgb(x, y + 1), vec3<f32>(0.299, 0.587, 0.114));
+    return length(vec2<f32>(r - l, d - u));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.w || gid.y >= params.h) {
+        return;
+    }
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let center = load_rgb(xi, yi);
+    let g0 = grad_at(xi, yi);
+    var best = center;
+    var best_g = g0;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            if (dx == 0 && dy == 0) { continue; }
+            let ng = grad_at(xi + dx, yi + dy);
+            if (ng > best_g) {
+                best_g = ng;
+                best = load_rgb(xi + dx, yi + dy);
+            }
+        }
+    }
+    let blend = clamp((0.25 + 0.55 * params.sharpness) * max(best_g - g0, 0.0) * params.strength, 0.0, 0.65);
+    dst_buf[gid.y * params.w + gid.x] = pack_rgba(mix(center, best, blend));
+}
+"#;
+
+/// GPU luma extraction + 2x pyramid downsample shader (4-level pyramid `OutputMip0..3`).
 pub const LSFG_LUMA_PYRAMID_WGSL: &str = r#"
 struct PyrParams {
     in_w: u32,
@@ -277,10 +382,7 @@ struct PyrParams {
 @group(0) @binding(3) var<storage, read_write> dst_luma: array<f32>;
 
 fn luma_from_rgba(p: u32) -> f32 {
-    let r = f32(p & 0xFFu);
-    let g = f32((p >> 8u) & 0xFFu);
-    let b = f32((p >> 16u) & 0xFFu);
-    return 0.299 * r + 0.587 * g + 0.114 * b;
+    return 0.299 * f32(p & 0xFFu) + 0.587 * f32((p >> 8u) & 0xFFu) + 0.114 * f32((p >> 16u) & 0xFFu);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -297,18 +399,53 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let y0 = min(gid.y * 2u, params.in_h - 1u);
         let x1 = min(x0 + 1u, params.in_w - 1u);
         let y1 = min(y0 + 1u, params.in_h - 1u);
-        let avg = 0.25 * (
+        dst_luma[gid.y * params.out_w + gid.x] = 0.25 * (
             src_luma[y0 * params.in_w + x0] +
             src_luma[y0 * params.in_w + x1] +
             src_luma[y1 * params.in_w + x0] +
             src_luma[y1 * params.in_w + x1]
         );
-        dst_luma[gid.y * params.out_w + gid.x] = avg;
     }
 }
 "#;
 
-/// Full GPU coarse-to-fine block-matching optical flow compute shader (mirrors LSFG `OutputFlow`).
+/// Temporal UI detection mask EMA update shader (mirrors `InputUiMask` / `OutputMask`).
+pub const LSFG_UI_MASK_WGSL: &str = r#"
+struct MaskParams {
+    w: u32,
+    h: u32,
+    alpha: f32,
+    diff_thresh: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: MaskParams;
+@group(0) @binding(1) var<storage, read> prev_buf: array<u32>;
+@group(0) @binding(2) var<storage, read> curr_buf: array<u32>;
+@group(0) @binding(3) var<storage, read_write> ui_mask: array<f32>;
+
+fn unpack_rgb(p: u32) -> vec3<f32> {
+    return vec3<f32>(
+        f32(p & 0xFFu) / 255.0,
+        f32((p >> 8u) & 0xFFu) / 255.0,
+        f32((p >> 16u) & 0xFFu) / 255.0,
+    );
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.w || gid.y >= params.h) {
+        return;
+    }
+    let idx = gid.y * params.w + gid.x;
+    let p = unpack_rgb(prev_buf[idx]);
+    let c = unpack_rgb(curr_buf[idx]);
+    let d = (abs(p.r - c.r) + abs(p.g - c.g) + abs(p.b - c.b)) / 3.0;
+    let is_static = select(0.0, 1.0, d < params.diff_thresh);
+    ui_mask[idx] = ui_mask[idx] * (1.0 - params.alpha) + is_static * params.alpha;
+}
+"#;
+
+/// Full GPU coarse-to-fine block-matching optical flow shader (supports 4-level pyramid seeding).
 pub const LSFG_OPTICAL_FLOW_WGSL: &str = r#"
 struct FlowParams {
     w: u32,
@@ -389,7 +526,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// GPU optical flow + bidirectional motion-compensated frame synthesis shader (LSFG).
+/// GPU bidirectional motion-compensated frame synthesis with temporal UI mask and disocclusion blending.
 pub const LSFG_SYNTH_WGSL: &str = r#"
 struct LsfgParams {
     w: u32,
@@ -399,14 +536,15 @@ struct LsfgParams {
     block_size: u32,
     t: f32,
     ui_threshold: f32,
-    _pad: f32,
+    use_ui_mask_buf: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: LsfgParams;
 @group(0) @binding(1) var<storage, read> prev_buf: array<u32>;
 @group(0) @binding(2) var<storage, read> curr_buf: array<u32>;
 @group(0) @binding(3) var<storage, read> flow_buf: array<vec2<f32>>;
-@group(0) @binding(4) var<storage, read_write> out_buf: array<u32>;
+@group(0) @binding(4) var<storage, read> ui_mask_buf: array<f32>;
+@group(0) @binding(5) var<storage, read_write> out_buf: array<u32>;
 
 fn unpack_rgb(p: u32) -> vec3<f32> {
     return vec3<f32>(
@@ -456,10 +594,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let prev_c = unpack_rgb(prev_buf[idx]);
     let curr_c = unpack_rgb(curr_buf[idx]);
 
-    let diff = abs(prev_c.r - curr_c.r) + abs(prev_c.g - curr_c.g) + abs(prev_c.b - curr_c.b);
-    if (diff < params.ui_threshold * 0.04) {
-        out_buf[idx] = pack_rgba(curr_c);
-        return;
+    if (params.use_ui_mask_buf != 0u) {
+        if (ui_mask_buf[idx] >= params.ui_threshold) {
+            out_buf[idx] = pack_rgba(curr_c);
+            return;
+        }
+    } else {
+        let diff = abs(prev_c.r - curr_c.r) + abs(prev_c.g - curr_c.g) + abs(prev_c.b - curr_c.b);
+        if (diff < params.ui_threshold * 0.04) {
+            out_buf[idx] = pack_rgba(curr_c);
+            return;
+        }
     }
 
     let gx = min(gid.x / params.block_size, params.grid_w - 1u);
@@ -471,6 +616,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inv_t = 1.0 - t;
     let p_prev = sample_buf(false, fx - mv.x * t, fy - mv.y * t);
     let p_curr = sample_buf(true, fx + mv.x * inv_t, fy + mv.y * inv_t);
-    out_buf[idx] = pack_rgba(mix(p_prev, p_curr, t));
+
+    // Disocclusion / warp inconsistency fallback to temporal blend
+    let consistency = length(p_prev - p_curr);
+    let warped = mix(p_prev, p_curr, t);
+    let fallback = mix(prev_c, curr_c, t);
+    let occ_w = clamp((consistency - 0.35) * 2.0, 0.0, 0.65);
+    out_buf[idx] = pack_rgba(mix(warped, fallback, occ_w));
 }
 "#;

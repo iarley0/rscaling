@@ -1,4 +1,5 @@
 //! C ABI exports mirroring the 11 functions exported by `Lossless.dll` (3.3.0.0).
+#![allow(unsafe_code)]
 
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};

@@ -153,6 +153,7 @@ impl FrameQueue {
 }
 
 /// Deterministic synthetic capture backend for headless Linux testing and benchmarks.
+#[derive(Debug)]
 pub struct SyntheticCapture {
     width: usize,
     height: usize,

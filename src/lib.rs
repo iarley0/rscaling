@@ -3,6 +3,7 @@ pub mod capture;
 pub mod capture_stream;
 pub mod config;
 pub mod cursor;
+pub mod desktop;
 pub mod engine;
 pub mod fps;
 pub mod frame;
@@ -256,12 +257,36 @@ show_captured = 1\n";
         assert_eq!(out.width, 128);
         assert_eq!(out.height, 72);
 
-        // Zero-readback texture dispatch test
-        let target = gpu.create_output_target(128, 72);
-        gpu.scale_into_texture(&target, &src, ScalingType::Ls1, 0.5, false);
-
-        // Full GPU multi-mip optical flow + LSFG synthesis test
+        // Zero-readback persistent staging + texture dispatch test
+        let mut target = gpu.create_output_target(64, 36, 128, 72);
+        gpu.process_into_texture(
+            &mut target,
+            &src,
+            ScalingType::Fsr,
+            0.5,
+            false,
+            Anime4kTier::Medium,
+            false,
+            0.5,
+            1,
+            0.5,
+        );
+        // Chain 4-level LSFG + temporal UI mask + multi-pass Anime4K directly on GPU
         let curr = RgbaFrame::synthetic_scene(64, 36, 4);
+        gpu.process_into_texture(
+            &mut target,
+            &curr,
+            ScalingType::Anime4k,
+            0.6,
+            false,
+            Anime4kTier::Small,
+            true,
+            0.5,
+            1,
+            0.5,
+        );
+
+        // Full GPU 4-level multi-mip optical flow + LSFG synthesis test
         let mid_full = gpu
             .lsfg_full_gpu(&src, &curr, 16, 0.5, 0.5)
             .expect("GPU full LSFG optical flow + synth failed");

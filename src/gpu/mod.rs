@@ -5,7 +5,7 @@ use wgpu::util::DeviceExt;
 
 use crate::frame::RgbaFrame;
 use crate::lsfg::OpticalFlowField;
-use crate::settings::ScalingType;
+use crate::settings::{Anime4kTier, ScalingType};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -22,6 +22,15 @@ struct ScaleUniforms {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct PostUniforms {
+    w: u32,
+    h: u32,
+    sharpness: f32,
+    strength: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct PyrUniforms {
     in_w: u32,
     in_h: u32,
@@ -31,6 +40,15 @@ struct PyrUniforms {
     _p0: u32,
     _p1: u32,
     _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaskUniforms {
+    w: u32,
+    h: u32,
+    alpha: f32,
+    diff_thresh: f32,
 }
 
 #[repr(C)]
@@ -60,28 +78,48 @@ struct LsfgUniforms {
     block_size: u32,
     t: f32,
     ui_threshold: f32,
-    _pad: f32,
+    use_ui_mask_buf: u32,
 }
 
-/// Persistent GPU output texture target for zero-readback presentation in `egui`/`wgpu`.
+/// Color precision mode for GPU output textures (SDR 8-bit or HDR 16-bit float).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuColorFormat {
+    SdrRgba8,
+    HdrRgba16Float,
+}
+
+/// Persistent GPU output target + staging buffers (reallocated only when dimensions change).
+#[derive(Debug)]
 pub struct GpuOutputTarget {
+    pub in_w: u32,
+    pub in_h: u32,
     pub width: u32,
     pub height: u32,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
-    dst_buf: wgpu::Buffer,
+    src_buf: wgpu::Buffer,
+    prev_buf: wgpu::Buffer,
+    ui_mask_buf: wgpu::Buffer,
+    has_prev: bool,
+    scratch_a: wgpu::Buffer,
+    scratch_b: wgpu::Buffer,
 }
 
 /// Real GPU compute backend powered by `wgpu` (Vulkan / GL fallback) with:
-/// - Zero-readback `wgpu::Texture` output target
-/// - Full GPU multi-mip coarse-to-fine optical flow + LSFG synthesis
+/// - Persistent staging buffers & zero-readback `wgpu::Texture` presentation
+/// - Multi-pass `FSR` (EASU+RCAS), `LS1`, and `Anime4K` (`S/M/L/VL/UL`)
+/// - 4-level pyramid (`mip0..3`) coarse-to-fine optical flow + persistent EMA temporal UI mask
+#[derive(Debug)]
 pub struct GpuContext {
     pub adapter_name: String,
     pub backend_name: String,
     device: wgpu::Device,
     queue: wgpu::Queue,
     scale_pipeline: wgpu::ComputePipeline,
+    rcas_pipeline: wgpu::ComputePipeline,
+    anime4k_pipeline: wgpu::ComputePipeline,
     pyr_pipeline: wgpu::ComputePipeline,
+    ui_mask_pipeline: wgpu::ComputePipeline,
     flow_pipeline: wgpu::ComputePipeline,
     lsfg_pipeline: wgpu::ComputePipeline,
 }
@@ -134,67 +172,33 @@ impl GpuContext {
         adapter_name: String,
         backend_name: String,
     ) -> Self {
-        let scale_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rscaling-scale-cs"),
-            source: wgpu::ShaderSource::Wgsl(shaders::SCALE_CS_WGSL.into()),
-        });
-        let scale_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rscaling-scale-pipeline"),
-            layout: None,
-            module: &scale_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let pyr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rscaling-pyr-cs"),
-            source: wgpu::ShaderSource::Wgsl(shaders::LSFG_LUMA_PYRAMID_WGSL.into()),
-        });
-        let pyr_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rscaling-pyr-pipeline"),
-            layout: None,
-            module: &pyr_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let flow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rscaling-flow-cs"),
-            source: wgpu::ShaderSource::Wgsl(shaders::LSFG_OPTICAL_FLOW_WGSL.into()),
-        });
-        let flow_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rscaling-flow-pipeline"),
-            layout: None,
-            module: &flow_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let lsfg_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rscaling-lsfg-cs"),
-            source: wgpu::ShaderSource::Wgsl(shaders::LSFG_SYNTH_WGSL.into()),
-        });
-        let lsfg_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rscaling-lsfg-pipeline"),
-            layout: None,
-            module: &lsfg_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let make = |label: &str, wgsl: &str| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: None,
+                module: &shader,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
 
         Self {
             adapter_name,
             backend_name,
+            scale_pipeline: make("rscaling-scale-cs", shaders::SCALE_CS_WGSL),
+            rcas_pipeline: make("rscaling-rcas-cs", shaders::FSR_RCAS_CS_WGSL),
+            anime4k_pipeline: make("rscaling-anime4k-cs", shaders::ANIME4K_PASS_CS_WGSL),
+            pyr_pipeline: make("rscaling-pyr-cs", shaders::LSFG_LUMA_PYRAMID_WGSL),
+            ui_mask_pipeline: make("rscaling-uimask-cs", shaders::LSFG_UI_MASK_WGSL),
+            flow_pipeline: make("rscaling-flow-cs", shaders::LSFG_OPTICAL_FLOW_WGSL),
+            lsfg_pipeline: make("rscaling-lsfg-cs", shaders::LSFG_SYNTH_WGSL),
             device,
             queue,
-            scale_pipeline,
-            pyr_pipeline,
-            flow_pipeline,
-            lsfg_pipeline,
         }
     }
 
@@ -202,15 +206,24 @@ impl GpuContext {
         &self.device
     }
 
-    /// Create or recreate a persistent GPU output texture target for zero-readback presentation.
-    pub fn create_output_target(&self, width: u32, height: u32) -> GpuOutputTarget {
-        let w = width.max(1);
-        let h = height.max(1);
+    /// Create or recreate persistent GPU buffers + output texture target for zero-readback rendering.
+    pub fn create_output_target(
+        &self,
+        in_w: u32,
+        in_h: u32,
+        out_w: u32,
+        out_h: u32,
+    ) -> GpuOutputTarget {
+        let iw = in_w.max(1);
+        let ih = in_h.max(1);
+        let ow = out_w.max(1);
+        let oh = out_h.max(1);
+
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rscaling-zero-readback-tex"),
             size: wgpu::Extent3d {
-                width: w,
-                height: h,
+                width: ow,
+                height: oh,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -221,145 +234,298 @@ impl GpuContext {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let row_pitch = align_256(w * 4);
-        let dst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rscaling-zero-readback-buf"),
-            size: (row_pitch * h) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+
+        let in_bytes = (iw * ih * 4) as u64;
+        let out_bytes = (align_256(ow * 4) * oh) as u64;
+        let mk_buf = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size.max(16),
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+
         GpuOutputTarget {
-            width: w,
-            height: h,
+            in_w: iw,
+            in_h: ih,
+            width: ow,
+            height: oh,
             texture,
             view,
-            dst_buf,
+            src_buf: mk_buf(
+                "rscaling-persistent-src",
+                in_bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            ),
+            prev_buf: mk_buf(
+                "rscaling-persistent-prev",
+                in_bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            ),
+            ui_mask_buf: mk_buf(
+                "rscaling-persistent-uimask",
+                in_bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            ),
+            has_prev: false,
+            scratch_a: mk_buf(
+                "rscaling-scratch-a",
+                out_bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            ),
+            scratch_b: mk_buf(
+                "rscaling-scratch-b",
+                out_bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            ),
         }
     }
 
-    /// Scale directly into a `GpuOutputTarget` texture with **zero CPU readback**.
-    pub fn scale_into_texture(
+    /// Full zero-readback GPU pipeline:
+    /// persistent buffer upload -> optional temporal UI mask & 4-level LSFG synthesis ->
+    /// multi-pass scaler (FSR EASU+RCAS / LS1 / Anime4K S..UL) -> `wgpu::Texture`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_into_texture(
         &self,
-        target: &GpuOutputTarget,
+        target: &mut GpuOutputTarget,
         src: &RgbaFrame,
         algo: ScalingType,
         sharpness: f32,
         performance: bool,
+        anime4k_tier: Anime4kTier,
+        use_lsfg: bool,
+        lsfg_t: f32,
+        ui_rate: u32,
+        ui_threshold: f32,
     ) {
-        let out_w = target.width;
-        let out_h = target.height;
-        let uniforms = ScaleUniforms {
-            in_w: src.width as u32,
-            in_h: src.height as u32,
-            out_w,
-            out_h,
+        let iw = target.in_w;
+        let ih = target.in_h;
+        let ow = target.width;
+        let oh = target.height;
+        let expected_in = (iw * ih * 4) as usize;
+        if src.data.len() < expected_in {
+            return;
+        }
+
+        // Upload straight into persistent GPU buffer (no per-frame allocation)
+        self.queue
+            .write_buffer(&target.src_buf, 0, &src.data[..expected_in]);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rscaling-live-encoder"),
+            });
+
+        // Optionally chain 4-level GPU LSFG optical flow + temporal UI mask before scaling
+        let scale_input_buf = if use_lsfg && target.has_prev {
+            let alpha = (0.15 * ui_rate.max(1) as f32).clamp(0.05, 0.9);
+            let mask_u = MaskUniforms {
+                w: iw,
+                h: ih,
+                alpha,
+                diff_thresh: 0.015,
+            };
+            let mask_u_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("lsfg-mask-u"),
+                    contents: bytemuck::bytes_of(&mask_u),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let mask_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lsfg-mask-bg"),
+                layout: &self.ui_mask_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: mask_u_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: target.prev_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: target.src_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: target.ui_mask_buf.as_entire_binding() },
+                ],
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("lsfg-ui-mask"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.ui_mask_pipeline);
+                pass.set_bind_group(0, &mask_bg, &[]);
+                pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
+            }
+
+            let lsfg_out = self.encode_lsfg_4level(
+                &mut encoder,
+                iw,
+                ih,
+                16,
+                &target.prev_buf,
+                &target.src_buf,
+                Some(&target.ui_mask_buf),
+                ui_threshold,
+                lsfg_t,
+            );
+            // Save current frame as next previous frame
+            encoder.copy_buffer_to_buffer(&target.src_buf, 0, &target.prev_buf, 0, expected_in as u64);
+            Some(lsfg_out)
+        } else {
+            encoder.copy_buffer_to_buffer(&target.src_buf, 0, &target.prev_buf, 0, expected_in as u64);
+            target.has_prev = true;
+            None
+        };
+
+        let active_in = scale_input_buf.as_ref().unwrap_or(&target.src_buf);
+
+        // Pass 1: Base spatial scale into scratch_a
+        let u = ScaleUniforms {
+            in_w: iw,
+            in_h: ih,
+            out_w: ow,
+            out_h: oh,
             algo: algo as u32,
             performance: u32::from(performance),
             sharpness: sharpness.clamp(0.0, 1.0),
             _pad: 0.0,
         };
-
-        let uniform_buf = self
+        let u_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("scale-tex-uniforms"),
-                contents: bytemuck::bytes_of(&uniforms),
+                contents: bytemuck::bytes_of(&u),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-        let src_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("scale-tex-src"),
-                contents: &src.data,
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-
-        let bind_group_layout = self.scale_pipeline.get_bind_group_layout(0);
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scale-tex-bg"),
-            layout: &bind_group_layout,
+            layout: &self.scale_pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: src_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: target.dst_buf.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: active_in.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: target.scratch_a.as_entire_binding() },
             ],
         });
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("scale-tex-encoder"),
-            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("scale-tex-pass"),
+                label: Some("scale-pass-1"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.scale_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(out_w.div_ceil(8), out_h.div_ceil(8), 1);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(ow.div_ceil(8), oh.div_ceil(8), 1);
         }
 
-        // GPU-only copy from compute storage buffer directly to sampled texture
-        let row_bytes = out_w * 4;
-        if row_bytes.is_multiple_of(256) {
-            encoder.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &target.dst_buf,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(row_bytes),
-                        rows_per_image: Some(out_h),
-                    },
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &target.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: out_w,
-                    height: out_h,
-                    depth_or_array_layers: 1,
-                },
-            );
-        } else {
-            // Fallback row-by-row copy when width*4 is not 256-byte aligned
-            let aligned_row = align_256(row_bytes);
-            encoder.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &target.dst_buf,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(aligned_row),
-                        rows_per_image: Some(out_h),
-                    },
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &target.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: out_w,
-                    height: out_h,
-                    depth_or_array_layers: 1,
-                },
-            );
+        // Pass 2+: Multi-pass refinement (FSR RCAS, LS1 RCAS, Anime4K S..UL iterations)
+        let mut final_is_a = true;
+        match algo {
+            ScalingType::Fsr => {
+                self.encode_post_pass(
+                    &mut encoder,
+                    &self.rcas_pipeline,
+                    ow,
+                    oh,
+                    sharpness,
+                    1.0,
+                    &target.scratch_a,
+                    &target.scratch_b,
+                );
+                final_is_a = false;
+            }
+            ScalingType::Ls1 if !performance => {
+                self.encode_post_pass(
+                    &mut encoder,
+                    &self.rcas_pipeline,
+                    ow,
+                    oh,
+                    sharpness,
+                    1.2,
+                    &target.scratch_a,
+                    &target.scratch_b,
+                );
+                final_is_a = false;
+            }
+            ScalingType::Anime4k => {
+                let passes = anime4k_tier.passes();
+                for _ in 0..passes {
+                    if final_is_a {
+                        self.encode_post_pass(
+                            &mut encoder,
+                            &self.anime4k_pipeline,
+                            ow,
+                            oh,
+                            sharpness,
+                            1.0,
+                            &target.scratch_a,
+                            &target.scratch_b,
+                        );
+                    } else {
+                        self.encode_post_pass(
+                            &mut encoder,
+                            &self.anime4k_pipeline,
+                            ow,
+                            oh,
+                            sharpness,
+                            1.0,
+                            &target.scratch_b,
+                            &target.scratch_a,
+                        );
+                    }
+                    final_is_a = !final_is_a;
+                }
+            }
+            _ => {}
         }
+
+        let final_buf = if final_is_a {
+            &target.scratch_a
+        } else {
+            &target.scratch_b
+        };
+        let aligned_row = align_256(ow * 4);
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: final_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(aligned_row),
+                    rows_per_image: Some(oh),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: ow,
+                height: oh,
+                depth_or_array_layers: 1,
+            },
+        );
 
         self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Scale directly into a `GpuOutputTarget` texture with zero CPU readback.
+    pub fn scale_into_texture(
+        &self,
+        target: &mut GpuOutputTarget,
+        src: &RgbaFrame,
+        algo: ScalingType,
+        sharpness: f32,
+        performance: bool,
+    ) {
+        self.process_into_texture(
+            target,
+            src,
+            algo,
+            sharpness,
+            performance,
+            Anime4kTier::Medium,
+            false,
+            0.5,
+            1,
+            0.5,
+        );
     }
 
     /// List all available `wgpu` adapters on the host.
@@ -405,7 +571,6 @@ impl GpuContext {
             sharpness: sharpness.clamp(0.0, 1.0),
             _pad: 0.0,
         };
-
         let uniform_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -420,7 +585,6 @@ impl GpuContext {
                 contents: &src.data,
                 usage: wgpu::BufferUsages::STORAGE,
             });
-
         let dst_size = (out_w * out_h * 4) as u64;
         let dst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scale-dst"),
@@ -434,27 +598,15 @@ impl GpuContext {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
-        let bind_group_layout = self.scale_pipeline.get_bind_group_layout(0);
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scale-bg"),
-            layout: &bind_group_layout,
+            layout: &self.scale_pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: src_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: dst_buf.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: src_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: dst_buf.as_entire_binding() },
             ],
         });
-
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -476,8 +628,7 @@ impl GpuContext {
         RgbaFrame::from_raw(out_w, out_h, data)
     }
 
-    /// Full GPU LSFG pipeline: 2-level luma pyramid downsample -> coarse-to-fine optical flow ->
-    /// bidirectional motion-compensated frame synthesis, all dispatched in one command submission.
+    /// Full GPU 4-level pyramid (`mip0..3`) LSFG optical flow + synthesis (with CPU readback).
     pub fn lsfg_full_gpu(
         &self,
         prev: &RgbaFrame,
@@ -488,83 +639,24 @@ impl GpuContext {
     ) -> Result<RgbaFrame, String> {
         let w = prev.width.min(curr.width) as u32;
         let h = prev.height.min(curr.height) as u32;
-        let bs = block_size.max(8);
-
-        let hw = (w / 2).max(1);
-        let hh = (h / 2).max(1);
-        let c_bs = (bs / 2).max(4);
-        let c_gw = hw.div_ceil(c_bs).max(1);
-        let c_gh = hh.div_ceil(c_bs).max(1);
-        let f_gw = w.div_ceil(bs).max(1);
-        let f_gh = h.div_ceil(bs).max(1);
-
+        let byte_len = (w * h * 4) as usize;
         let prev_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("lsfg-full-prev"),
-                contents: &prev.data[..(w * h * 4) as usize],
+                contents: &prev.data[..byte_len],
                 usage: wgpu::BufferUsages::STORAGE,
             });
         let curr_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("lsfg-full-curr"),
-                contents: &curr.data[..(w * h * 4) as usize],
+                contents: &curr.data[..byte_len],
                 usage: wgpu::BufferUsages::STORAGE,
             });
-
-        let dummy_luma = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lsfg-dummy-luma"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let prev_l0 = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lsfg-prev-l0"),
-            size: (w * h * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let curr_l0 = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lsfg-curr-l0"),
-            size: (w * h * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let prev_l1 = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lsfg-prev-l1"),
-            size: (hw * hh * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let curr_l1 = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lsfg-curr-l1"),
-            size: (hw * hh * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let flow_coarse = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lsfg-flow-coarse"),
-            size: (c_gw * c_gh * 8) as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let flow_fine = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lsfg-flow-fine"),
-            size: (f_gw * f_gh * 8) as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let dst_size = (w * h * 4) as u64;
-        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lsfg-full-out"),
-            size: dst_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
         let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lsfg-full-readback"),
-            size: dst_size,
+            size: byte_len as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -572,96 +664,23 @@ impl GpuContext {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("lsfg-full-encoder"),
+                label: Some("lsfg-4level-encoder"),
             });
-
-        // 1. Extract luma mip0 for prev & curr
-        self.encode_pyramid(&mut encoder, w, h, w, h, true, &prev_buf, &dummy_luma, &prev_l0);
-        self.encode_pyramid(&mut encoder, w, h, w, h, true, &curr_buf, &dummy_luma, &curr_l0);
-
-        // 2. Downsample to mip1
-        self.encode_pyramid(&mut encoder, w, h, hw, hh, false, &prev_buf, &prev_l0, &prev_l1);
-        self.encode_pyramid(&mut encoder, w, h, hw, hh, false, &curr_buf, &curr_l0, &curr_l1);
-
-        // 3. Coarse optical flow on mip1
-        self.encode_flow(
-            &mut encoder,
-            hw,
-            hh,
-            c_gw,
-            c_gh,
-            c_gw,
-            c_gh,
-            c_bs,
-            6,
-            false,
-            &prev_l1,
-            &curr_l1,
-            &flow_coarse,
-            &flow_coarse,
-        );
-
-        // 4. Fine optical flow on mip0 seeded from mip1
-        self.encode_flow(
+        let out_buf = self.encode_lsfg_4level(
             &mut encoder,
             w,
             h,
-            f_gw,
-            f_gh,
-            c_gw,
-            c_gh,
-            bs,
-            3,
-            true,
-            &prev_l0,
-            &curr_l0,
-            &flow_coarse,
-            &flow_fine,
-        );
-
-        // 5. Bidirectional motion-compensated synthesis
-        let lsfg_u = LsfgUniforms {
-            w,
-            h,
-            grid_w: f_gw,
-            grid_h: f_gh,
-            block_size: bs,
-            t: t.clamp(0.0, 1.0),
+            block_size,
+            &prev_buf,
+            &curr_buf,
+            None,
             ui_threshold,
-            _pad: 0.0,
-        };
-        let u_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("lsfg-synth-u"),
-                contents: bytemuck::bytes_of(&lsfg_u),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lsfg-synth-bg"),
-            layout: &self.lsfg_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: prev_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: curr_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: flow_fine.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: out_buf.as_entire_binding() },
-            ],
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("lsfg-full-synth"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.lsfg_pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-        }
-
-        encoder.copy_buffer_to_buffer(&out_buf, 0, &readback_buf, 0, dst_size);
+            t,
+        );
+        encoder.copy_buffer_to_buffer(&out_buf, 0, &readback_buf, 0, byte_len as u64);
         self.queue.submit(Some(encoder.finish()));
 
-        let data = self.readback_buffer(&readback_buf, dst_size as usize)?;
+        let data = self.readback_buffer(&readback_buf, byte_len)?;
         RgbaFrame::from_raw(w as usize, h as usize, data)
     }
 
@@ -684,10 +703,15 @@ impl GpuContext {
             block_size: flow.block_size as u32,
             t: t.clamp(0.0, 1.0),
             ui_threshold,
-            _pad: 0.0,
+            use_ui_mask_buf: 0,
         };
         let flow_vec2: Vec<[f32; 2]> = flow.vectors.iter().map(|v| [v.dx, v.dy]).collect();
-
+        let dummy_mask = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lsfg-dummy-mask"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let uniform_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -716,7 +740,6 @@ impl GpuContext {
                 contents: bytemuck::cast_slice(&flow_vec2),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-
         let dst_size = (w * h * 4) as u64;
         let dst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lsfg-dst"),
@@ -730,20 +753,18 @@ impl GpuContext {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
-        let bind_group_layout = self.lsfg_pipeline.get_bind_group_layout(0);
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lsfg-bg"),
-            layout: &bind_group_layout,
+            layout: &self.lsfg_pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: prev_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: curr_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: flow_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: dst_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: dummy_mask.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: dst_buf.as_entire_binding() },
             ],
         });
-
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -763,6 +784,189 @@ impl GpuContext {
 
         let data = self.readback_buffer(&readback_buf, dst_size as usize)?;
         RgbaFrame::from_raw(w, h, data)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_lsfg_4level(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        w: u32,
+        h: u32,
+        block_size: u32,
+        prev_buf: &wgpu::Buffer,
+        curr_buf: &wgpu::Buffer,
+        ui_mask_opt: Option<&wgpu::Buffer>,
+        ui_threshold: f32,
+        t: f32,
+    ) -> wgpu::Buffer {
+        let bs0 = block_size.max(8);
+        let dims = [
+            (w, h, bs0),
+            ((w / 2).max(1), (h / 2).max(1), (bs0 / 2).max(4)),
+            ((w / 4).max(1), (h / 4).max(1), (bs0 / 4).max(4)),
+            ((w / 8).max(1), (h / 8).max(1), (bs0 / 8).max(4)),
+        ];
+
+        let mk = |label: &str, size: u64| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size.max(16),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+
+        let dummy_luma = mk("lsfg-dummy-luma", 16);
+        let prev_mips = [
+            mk("p-l0", (dims[0].0 * dims[0].1 * 4) as u64),
+            mk("p-l1", (dims[1].0 * dims[1].1 * 4) as u64),
+            mk("p-l2", (dims[2].0 * dims[2].1 * 4) as u64),
+            mk("p-l3", (dims[3].0 * dims[3].1 * 4) as u64),
+        ];
+        let curr_mips = [
+            mk("c-l0", (dims[0].0 * dims[0].1 * 4) as u64),
+            mk("c-l1", (dims[1].0 * dims[1].1 * 4) as u64),
+            mk("c-l2", (dims[2].0 * dims[2].1 * 4) as u64),
+            mk("c-l3", (dims[3].0 * dims[3].1 * 4) as u64),
+        ];
+
+        // Build 4-level luma pyramid (mip0..3)
+        self.encode_pyramid(encoder, w, h, dims[0].0, dims[0].1, true, prev_buf, &dummy_luma, &prev_mips[0]);
+        self.encode_pyramid(encoder, w, h, dims[0].0, dims[0].1, true, curr_buf, &dummy_luma, &curr_mips[0]);
+        for lvl in 1..4 {
+            self.encode_pyramid(
+                encoder,
+                dims[lvl - 1].0,
+                dims[lvl - 1].1,
+                dims[lvl].0,
+                dims[lvl].1,
+                false,
+                prev_buf,
+                &prev_mips[lvl - 1],
+                &prev_mips[lvl],
+            );
+            self.encode_pyramid(
+                encoder,
+                dims[lvl - 1].0,
+                dims[lvl - 1].1,
+                dims[lvl].0,
+                dims[lvl].1,
+                false,
+                curr_buf,
+                &curr_mips[lvl - 1],
+                &curr_mips[lvl],
+            );
+        }
+
+        // Coarse-to-fine optical flow from mip3 down to mip0
+        let grids: [(u32, u32); 4] = [
+            (dims[0].0.div_ceil(dims[0].2).max(1), dims[0].1.div_ceil(dims[0].2).max(1)),
+            (dims[1].0.div_ceil(dims[1].2).max(1), dims[1].1.div_ceil(dims[1].2).max(1)),
+            (dims[2].0.div_ceil(dims[2].2).max(1), dims[2].1.div_ceil(dims[2].2).max(1)),
+            (dims[3].0.div_ceil(dims[3].2).max(1), dims[3].1.div_ceil(dims[3].2).max(1)),
+        ];
+        let flow_mips = [
+            mk("f-l0", (grids[0].0 * grids[0].1 * 8) as u64),
+            mk("f-l1", (grids[1].0 * grids[1].1 * 8) as u64),
+            mk("f-l2", (grids[2].0 * grids[2].1 * 8) as u64),
+            mk("f-l3", (grids[3].0 * grids[3].1 * 8) as u64),
+        ];
+        self.encode_flow(
+            encoder, dims[3].0, dims[3].1, grids[3].0, grids[3].1, grids[3].0, grids[3].1,
+            dims[3].2, 4, false, &prev_mips[3], &curr_mips[3], &flow_mips[3], &flow_mips[3],
+        );
+        for lvl in (0..3).rev() {
+            self.encode_flow(
+                encoder, dims[lvl].0, dims[lvl].1, grids[lvl].0, grids[lvl].1,
+                grids[lvl + 1].0, grids[lvl + 1].1, dims[lvl].2, 2, true,
+                &prev_mips[lvl], &curr_mips[lvl], &flow_mips[lvl + 1], &flow_mips[lvl],
+            );
+        }
+
+        // Synthesis with optional temporal UI mask buffer
+        let out_buf = mk("lsfg-4lvl-out", (w * h * 4) as u64);
+        let dummy_mask = mk("lsfg-dummy-mask", 16);
+        let mask_binding = ui_mask_opt.unwrap_or(&dummy_mask);
+        let lsfg_u = LsfgUniforms {
+            w,
+            h,
+            grid_w: grids[0].0,
+            grid_h: grids[0].1,
+            block_size: dims[0].2,
+            t: t.clamp(0.0, 1.0),
+            ui_threshold,
+            use_ui_mask_buf: u32::from(ui_mask_opt.is_some()),
+        };
+        let u_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("lsfg-4lvl-u"),
+                contents: bytemuck::bytes_of(&lsfg_u),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lsfg-4lvl-bg"),
+            layout: &self.lsfg_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: prev_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: curr_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: flow_mips[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: mask_binding.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: out_buf.as_entire_binding() },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("lsfg-4lvl-synth"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.lsfg_pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        out_buf
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_post_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::ComputePipeline,
+        w: u32,
+        h: u32,
+        sharpness: f32,
+        strength: f32,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+    ) {
+        let u = PostUniforms {
+            w,
+            h,
+            sharpness: sharpness.clamp(0.0, 1.0),
+            strength,
+        };
+        let u_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("post-u"),
+                contents: bytemuck::bytes_of(&u),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post-bg"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: src.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: dst.as_entire_binding() },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("post-pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -853,7 +1057,6 @@ impl GpuContext {
                 contents: bytemuck::bytes_of(&u),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-        // Avoid aliasing binding 3 (read) and 4 (read_write) on coarse pass
         let coarse_dummy;
         let binding_coarse = if use_coarse {
             coarse_flow

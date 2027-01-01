@@ -29,6 +29,88 @@ pub struct DisplayInfo {
     pub refresh_hz: f32,
 }
 
+/// Query the currently focused window (for auto-scale profile matching).
+pub fn active_window() -> Option<WindowInfo> {
+    let out = Command::new("hyprctl")
+        .args(["-j", "activewindow"])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let client: HyprClient = serde_json::from_slice(&out.stdout).ok()?;
+        if client.mapped && client.size[0] > 0 && client.size[1] > 0 {
+            return Some(WindowInfo {
+                id: client.address,
+                title: client.title,
+                app_class: client.class,
+                x: client.at[0],
+                y: client.at[1],
+                width: client.size[0],
+                height: client.size[1],
+                backend: "wayland-hyprland".to_string(),
+            });
+        }
+    }
+    None
+}
+
+/// Persistent X11 capture session reusing one `RustConnection` across frames (no per-frame reconnect).
+impl std::fmt::Debug for PersistentX11Capture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistentX11Capture")
+            .field("window", &self.window)
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct PersistentX11Capture {
+    conn: RustConnection,
+    window: u32,
+}
+
+impl PersistentX11Capture {
+    pub fn open(window_id: Option<u32>) -> Result<Self, String> {
+        let (conn, screen_num) =
+            RustConnection::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
+        let window = window_id.unwrap_or_else(|| conn.setup().roots[screen_num].root);
+        Ok(Self { conn, window })
+    }
+
+    pub fn capture(&self) -> Result<RgbaFrame, String> {
+        let geom = self
+            .conn
+            .get_geometry(self.window)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?;
+        let img = self
+            .conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                self.window,
+                0,
+                0,
+                geom.width,
+                geom.height,
+                !0,
+            )
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?;
+
+        let w = geom.width as usize;
+        let h = geom.height as usize;
+        let mut frame = RgbaFrame::new(w, h);
+        for (i, chunk) in img.data.chunks_exact(4).take(w * h).enumerate() {
+            let o = i * 4;
+            frame.data[o] = chunk[2];
+            frame.data[o + 1] = chunk[1];
+            frame.data[o + 2] = chunk[0];
+            frame.data[o + 3] = 255;
+        }
+        Ok(frame)
+    }
+}
+
 /// Enumerate connected displays and refresh rates via Hyprland (`hyprctl`) or X11 RandR.
 pub fn list_displays() -> Vec<DisplayInfo> {
     if let Ok(monitors) = list_hyprland_monitors()
@@ -80,6 +162,7 @@ pub fn capture_once(target: Option<&WindowInfo>) -> Result<RgbaFrame, String> {
 }
 
 /// Live Linux window capture backend implementing `CaptureBackend`.
+#[derive(Debug)]
 pub struct LinuxCaptureBackend {
     pub target: Option<WindowInfo>,
     start_instant: std::time::Instant,

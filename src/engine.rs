@@ -14,6 +14,16 @@ pub type StatusCallback = Box<dyn Fn(&str) + Send + Sync>;
 
 /// High-level orchestration engine mirroring `Lossless.dll`'s 11 exported entry points,
 /// with optional `wgpu`/Vulkan compute acceleration and real Linux display/adapter discovery.
+impl std::fmt::Debug for LosslessEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LosslessEngine")
+            .field("initialized", &self.initialized)
+            .field("active", &self.active)
+            .field("use_gpu", &self.use_gpu)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct LosslessEngine {
     initialized: bool,
     active: bool,

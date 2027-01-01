@@ -77,6 +77,14 @@ struct SharedSlot {
 
 /// Non-blocking continuous background capture stream.
 /// Keeps the latest frame in a shared slot so capture latency never stalls the render/GUI thread.
+impl std::fmt::Debug for CaptureStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaptureStream")
+            .field("running", &self.running.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct CaptureStream {
     running: Arc<AtomicBool>,
     slot: Arc<Mutex<SharedSlot>>,
@@ -104,12 +112,25 @@ impl CaptureStream {
                 let mut frame_idx = 0u64;
                 let mut ema_fps = 0.0f64;
 
+                let x11_session = if !synthetic
+                    && target.as_ref().is_some_and(|w| w.backend == "x11")
+                {
+                    target
+                        .as_ref()
+                        .and_then(|w| w.id.parse::<u32>().ok())
+                        .and_then(|id| linux_capture::PersistentX11Capture::open(Some(id)).ok())
+                } else {
+                    None
+                };
+
                 while run_flag.load(Ordering::Relaxed) {
                     let result = if synthetic {
                         let motion = ((frame_idx * 4) % 160) as i32;
                         frame_idx += 1;
                         thread::sleep(Duration::from_millis(8));
                         Ok(RgbaFrame::synthetic_scene(320, 180, motion))
+                    } else if let Some(x11) = &x11_session {
+                        x11.capture()
                     } else {
                         linux_capture::capture_once(target.as_ref())
                     };

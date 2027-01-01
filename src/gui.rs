@@ -24,6 +24,15 @@ enum ActiveTab {
     System,
 }
 
+impl std::fmt::Debug for RscalingApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RscalingApp")
+            .field("live_running", &self.live_running)
+            .field("overlay_open", &self.overlay_open)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct RscalingApp {
     engine: LosslessEngine,
     store: ProfileStore,
@@ -242,23 +251,32 @@ impl RscalingApp {
         };
 
         let t0 = Instant::now();
-        let out_w = ((captured.frame.width as f32 * self.engine.settings.scale_factor.max(0.1))
+        // Zero-readback GPU texture path (persistent buffers + 4-level LSFG + multi-pass scaler)
+        let cropped = crate::scalers::crop_frame(
+            &captured.frame,
+            self.engine.settings.crop_top,
+            self.engine.settings.crop_bottom,
+            self.engine.settings.crop_left,
+            self.engine.settings.crop_right,
+        );
+        let in_w = cropped.width as u32;
+        let in_h = cropped.height as u32;
+        let out_w = ((cropped.width as f32 * self.engine.settings.scale_factor.max(0.1))
             .round() as u32)
             .max(1);
-        let out_h = ((captured.frame.height as f32 * self.engine.settings.scale_factor.max(0.1))
+        let out_h = ((cropped.height as f32 * self.engine.settings.scale_factor.max(0.1))
             .round() as u32)
             .max(1);
 
-        // Zero-readback GPU texture path when sharing eframe's wgpu RenderState
         if self.engine.use_gpu
             && let (Some(gpu), Some(rs)) = (&self.zero_copy_gpu, eframe_frame.wgpu_render_state())
         {
             let need_realloc = self
                 .zero_copy_target
                 .as_ref()
-                .is_none_or(|t| t.width != out_w || t.height != out_h);
+                .is_none_or(|t| t.in_w != in_w || t.in_h != in_h || t.width != out_w || t.height != out_h);
             if need_realloc {
-                let target = gpu.create_output_target(out_w, out_h);
+                let target = gpu.create_output_target(in_w, in_h, out_w, out_h);
                 let mut renderer = rs.renderer.write();
                 let tex_id = match self.zero_copy_tex_id {
                     Some(id) => {
@@ -279,13 +297,19 @@ impl RscalingApp {
                 self.zero_copy_target = Some(target);
                 self.zero_copy_tex_id = Some(tex_id);
             }
-            if let Some(target) = &self.zero_copy_target {
-                gpu.scale_into_texture(
+            if let Some(target) = &mut self.zero_copy_target {
+                let use_lsfg = self.engine.settings.frame_gen_version != FrameGenVersion::Off;
+                gpu.process_into_texture(
                     target,
-                    &captured.frame,
+                    &cropped,
                     self.engine.settings.scaling_type,
                     self.engine.settings.sharpness,
                     self.engine.settings.performance_mode,
+                    self.engine.settings.anime4k_tier,
+                    use_lsfg,
+                    0.5,
+                    self.engine.config.lsfg.ui_detection_rate,
+                    self.engine.config.lsfg.ui_detection_threshold,
                 );
                 self.last_frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.last_output_size = (out_w as usize, out_h as usize);
@@ -414,7 +438,7 @@ impl eframe::App for RscalingApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("rscaling v0.3")
+                        RichText::new("rscaling v0.4")
                             .size(18.0)
                             .strong()
                             .color(Color32::from_rgb(110, 205, 255)),
@@ -729,6 +753,14 @@ impl RscalingApp {
                     ui.checkbox(&mut s.adjust_cursor_speed, "Ajustar velocidade");
                     ui.checkbox(&mut s.multi_display_mode, "Modo multi-monitor");
                     ui.separator();
+                    ui.label(RichText::new("Crop (px)").strong());
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut s.crop_top).range(0..=500).prefix("T:"));
+                        ui.add(egui::DragValue::new(&mut s.crop_bottom).range(0..=500).prefix("B:"));
+                        ui.add(egui::DragValue::new(&mut s.crop_left).range(0..=500).prefix("L:"));
+                        ui.add(egui::DragValue::new(&mut s.crop_right).range(0..=500).prefix("R:"));
+                    });
+                    ui.separator();
                     ui.checkbox(&mut self.engine.use_gpu, "GPU Compute Zero-Readback (wgpu)");
                     if ui.button("Registrar hotkey global Hyprland (Ctrl+Alt+S)").clicked() {
                         match crate::hotkey::register_hyprland_bind("CTRL ALT", "S") {
@@ -754,6 +786,24 @@ impl RscalingApp {
             ui.horizontal(|ui| {
                 if ui.button("Capturar 1 frame agora").clicked() {
                     self.step_pipeline(ctx, frame);
+                }
+                if ui.button("Abrir imagem...").clicked()
+                    && let Some(path) = crate::desktop::pick_open_image()
+                {
+                    match RgbaFrame::load_image(&path) {
+                        Ok(img) => {
+                            let outs = self.engine.process_frame(crate::capture::CapturedFrame {
+                                frame: img,
+                                timestamp_s: 0.0,
+                            });
+                            if let Some(last) = outs.last() {
+                                self.last_output_size = (last.width, last.height);
+                                self.upload_preview(ctx, last);
+                                self.status_line = format!("Escalado {}", path.display());
+                            }
+                        }
+                        Err(e) => self.status_line = format!("Erro: {e}"),
+                    }
                 }
                 if ui.button("Overlay Click-Through").clicked() {
                     self.overlay_open = !self.overlay_open;
@@ -816,6 +866,12 @@ impl RscalingApp {
             }
             if ui.button("Executar benchmark (CPU vs GPU)").clicked() {
                 self.run_quick_bench();
+            }
+            if ui.button("Instalar atalho .desktop").clicked() {
+                match crate::desktop::install_desktop_entry() {
+                    Ok(msg) => self.status_line = msg.replace('\n', " "),
+                    Err(e) => self.status_line = format!("Erro: {e}"),
+                }
             }
         });
         ui.separator();
@@ -888,7 +944,7 @@ fn configure_theme(ctx: &egui::Context) {
 pub fn run_gui() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("rscaling v0.3 — Lossless Scaling (Rust)")
+            .with_title("rscaling v0.4 — Lossless Scaling (Rust)")
             .with_inner_size([1080.0, 700.0])
             .with_min_inner_size([760.0, 500.0]),
         ..Default::default()

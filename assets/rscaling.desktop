@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=rscaling
+Comment=Clean-room Rust scaling & frame generation (wgpu/Vulkan)
+Exec=rscaling gui
+Icon=rscaling
+Terminal=false
+Categories=Game;Utility;Graphics;
+Keywords=scaling;upscaling;fsr;lsfg;lossless;

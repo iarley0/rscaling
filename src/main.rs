@@ -61,6 +61,13 @@ fn main() {
                 }
             }
         }
+        "install-desktop" => match rscaling::desktop::install_desktop_entry() {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
         "info" => cmd_info(),
         "windows" => cmd_windows(),
         "displays" => cmd_displays(),
@@ -107,6 +114,7 @@ fn print_help() {
          \trscaling profiles            Show saved profiles JSON path and entries\n\
          \trscaling ctl <cmd>           Send global IPC command (toggle|start|stop|overlay|quit)\n\
          \trscaling bind-hotkey [--mods <m>] [--key <k>]  Register Hyprland global keybind\n\
+         \trscaling install-desktop     Install .desktop launcher & SVG icon\n\
          \trscaling config [--file <p>] Show/validate config.ini\n\
          \trscaling capture --output <path.png|jpg|webp|ppm> [--window <index>]\n\
          \trscaling scale --algo <name> [--factor <f>] [--sharpness <f>] [--gpu] [--input <img|ppm>] [--output <img|ppm>]\n\

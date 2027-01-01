@@ -45,6 +45,7 @@ pub fn default_socket_path() -> PathBuf {
 }
 
 /// Non-blocking IPC server allowing global Wayland/X11 compositor binds to control `rscaling`.
+#[derive(Debug)]
 pub struct HotkeyServer {
     pub socket_path: PathBuf,
     rx: Receiver<ControlCommand>,
