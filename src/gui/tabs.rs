@@ -607,10 +607,7 @@ impl RscalingApp {
                     st.manifest_path.display()
                 ));
                 ui.label("• Steam: ENABLE_RSCALING=1 RSCALING_MULTIPLIER=2 %command%");
-                ui.label(format!(
-                    "• Sober (Flatpak): {}",
-                    crate::vk_layer::flatpak_sober_command()
-                ));
+                ui.label(format!("• Sober (Flatpak): {}", self.flatpak_sober_cmd));
             }
             Err(e) => {
                 ui.label(format!("• Erro ao consultar layer: {e}"));

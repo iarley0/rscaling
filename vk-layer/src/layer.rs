@@ -30,18 +30,20 @@ pub struct VkNegotiateLayerInterface {
 }
 
 #[repr(C)]
-struct VkLayerInstanceLink {
-    p_next: *mut VkLayerInstanceLink,
-    pfn_next_get_instance_proc_addr: Option<vk::PFN_vkGetInstanceProcAddr>,
-    pfn_next_get_physical_device_proc_addr: *const c_void,
+#[derive(Debug)]
+pub struct VkLayerInstanceLink {
+    pub p_next: *mut VkLayerInstanceLink,
+    pub pfn_next_get_instance_proc_addr: Option<vk::PFN_vkGetInstanceProcAddr>,
+    pub pfn_next_get_physical_device_proc_addr: *const c_void,
 }
 
 #[repr(C)]
-struct VkLayerInstanceCreateInfo {
-    s_type: i32,
-    p_next: *const c_void,
-    function: u32,
-    p_layer_info: *mut VkLayerInstanceLink,
+#[derive(Debug)]
+pub struct VkLayerInstanceCreateInfo {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub function: u32,
+    pub p_layer_info: *mut VkLayerInstanceLink,
 }
 
 #[repr(C)]
@@ -67,6 +69,8 @@ struct InstanceData {
     has_surface: bool,
 }
 
+type SwapchainSlot = Arc<Mutex<Option<SwapchainFrameGen>>>;
+
 struct DeviceData {
     device: ash::Device,
     physical_device: vk::PhysicalDevice,
@@ -80,7 +84,10 @@ struct DeviceData {
     mem_props: vk::PhysicalDeviceMemoryProperties,
     config: LayerConfig,
     queue_families: Mutex<HashMap<u64, u32>>,
-    swapchains: Mutex<HashMap<u64, Arc<Mutex<SwapchainFrameGen>>>>,
+    swapchains: Mutex<HashMap<u64, SwapchainSlot>>,
+    /// Presentation-wait semaphores retired on `vkDestroySwapchainKHR` and freed at `vkDestroyDevice`,
+    /// guaranteeing `VUID-vkDestroySemaphore-semaphore-05149` compliance during WSI async presentation.
+    retired_semaphores: Mutex<Vec<vk::Semaphore>>,
 }
 
 fn instances() -> &'static Mutex<HashMap<usize, Arc<InstanceData>>> {
@@ -121,6 +128,120 @@ fn to_void_fn(ptr: *const c_void) -> vk::PFN_vkVoidFunction {
     unsafe { std::mem::transmute::<*const c_void, vk::PFN_vkVoidFunction>(ptr) }
 }
 
+// SAFETY: `p_next` must be null or point to a valid Vulkan `pNext` linked list of `BaseInStructure` headers.
+/// Safely walk a heterogeneous `pNext` chain using 16-byte `vk::BaseInStructure` before casting
+/// only the matched `VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO` node via raw pointers (zero UB).
+///
+/// # Safety
+/// `p_next` must be null or point to a valid Vulkan `pNext` linked list.
+pub(crate) unsafe fn advance_instance_link_info(
+    mut p_next: *const c_void,
+) -> Option<vk::PFN_vkGetInstanceProcAddr> {
+    while !p_next.is_null() {
+        let base = p_next.cast::<vk::BaseInStructure<'_>>();
+        // SAFETY: every Vulkan `pNext` struct starts with `(sType, pNext)` (`BaseInStructure`).
+        let (s_type, next_node) = unsafe { ((*base).s_type.as_raw(), (*base).p_next) };
+        if s_type == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO {
+            let info = p_next as *mut VkLayerInstanceCreateInfo;
+            // SAFETY: `s_type` matched `VkLayerInstanceCreateInfo`; raw field read/write avoids `&mut` aliasing UB.
+            let (function, layer_info) = unsafe {
+                (
+                    std::ptr::addr_of!((*info).function).read(),
+                    std::ptr::addr_of!((*info).p_layer_info).read(),
+                )
+            };
+            if function == VK_LAYER_LINK_INFO && !layer_info.is_null() {
+                // SAFETY: `layer_info` is a valid non-null `VkLayerInstanceLink` from the Vulkan loader.
+                let (next_gipa, next_link) = unsafe {
+                    (
+                        std::ptr::addr_of!((*layer_info).pfn_next_get_instance_proc_addr).read(),
+                        std::ptr::addr_of!((*layer_info).p_next).read(),
+                    )
+                };
+                if let Some(gipa) = next_gipa {
+                    // SAFETY: advancing loader link pointer for downstream layers per Khronos spec.
+                    unsafe {
+                        std::ptr::addr_of_mut!((*info).p_layer_info).write(next_link);
+                    }
+                    return Some(gipa);
+                }
+                return None;
+            }
+        }
+        p_next = next_node.cast::<c_void>();
+    }
+    None
+}
+
+/// Safely walk a heterogeneous `pNext` chain using 16-byte `vk::BaseInStructure` before casting
+/// only the matched `VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO` node via raw pointers (zero UB).
+// SAFETY: `p_next` must be null or point to a valid Vulkan `pNext` linked list of `BaseInStructure` headers.
+unsafe fn advance_device_link_info(
+    mut p_next: *const c_void,
+) -> Option<(vk::PFN_vkGetInstanceProcAddr, vk::PFN_vkGetDeviceProcAddr)> {
+    while !p_next.is_null() {
+        let base = p_next.cast::<vk::BaseInStructure<'_>>();
+        // SAFETY: every Vulkan `pNext` struct starts with `(sType, pNext)` (`BaseInStructure`).
+        let (s_type, next_node) = unsafe { ((*base).s_type.as_raw(), (*base).p_next) };
+        if s_type == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO {
+            let info = p_next as *mut VkLayerDeviceCreateInfo;
+            // SAFETY: `s_type` matched `VkLayerDeviceCreateInfo`; raw pointer access avoids `&mut` UB.
+            let (function, layer_info) = unsafe {
+                (
+                    std::ptr::addr_of!((*info).function).read(),
+                    std::ptr::addr_of!((*info).p_layer_info).read(),
+                )
+            };
+            if function == VK_LAYER_LINK_INFO && !layer_info.is_null() {
+                // SAFETY: `layer_info` is a valid non-null `VkLayerDeviceLink` from the Vulkan loader.
+                let (next_gipa, next_gdpa, next_link) = unsafe {
+                    (
+                        std::ptr::addr_of!((*layer_info).pfn_next_get_instance_proc_addr).read(),
+                        std::ptr::addr_of!((*layer_info).pfn_next_get_device_proc_addr).read(),
+                        std::ptr::addr_of!((*layer_info).p_next).read(),
+                    )
+                };
+                if let (Some(gipa), Some(gdpa)) = (next_gipa, next_gdpa) {
+                    // SAFETY: advancing loader link pointer for downstream layers per Khronos spec.
+                    unsafe {
+                        std::ptr::addr_of_mut!((*info).p_layer_info).write(next_link);
+                    }
+                    return Some((gipa, gdpa));
+                }
+                return None;
+            }
+        }
+        p_next = next_node.cast::<c_void>();
+    }
+    None
+}
+
+/// Inspect `SwapchainCreateInfoKHR::pNext` safely for `VkSwapchainPresentModesCreateInfoEXT`
+/// (`VK_EXT_swapchain_maintenance1`) so we never override `present_mode` to a mode excluded by it.
+// SAFETY: `p_next` must be null or a valid Vulkan `pNext` chain.
+unsafe fn swapchain_compatible_present_modes(
+    mut p_next: *const c_void,
+) -> Option<Vec<vk::PresentModeKHR>> {
+    while !p_next.is_null() {
+        let base = p_next.cast::<vk::BaseInStructure<'_>>();
+        // SAFETY: every Vulkan `pNext` struct starts with `BaseInStructure`.
+        let (s_type, next_node) = unsafe { ((*base).s_type, (*base).p_next) };
+        if s_type == vk::StructureType::SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT {
+            let pm = p_next.cast::<vk::SwapchainPresentModesCreateInfoEXT<'_>>();
+            // SAFETY: `s_type` matched `SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT`.
+            let (count, ptr) = unsafe { ((*pm).present_mode_count, (*pm).p_present_modes) };
+            if count > 0 && !ptr.is_null() {
+                // SAFETY: `ptr` points to `count` valid `VkPresentModeKHR` entries per spec.
+                let slice = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
+                return Some(slice.to_vec());
+            }
+            return Some(Vec::new());
+        }
+        p_next = next_node.cast::<c_void>();
+    }
+    None
+}
+
 // SAFETY: Khronos loader invokes this C ABI entry point with a valid negotiation struct pointer.
 /// Khronos Vulkan Loader-Layer negotiation entry point.
 ///
@@ -135,12 +256,13 @@ pub unsafe extern "system" fn vkNegotiateLoaderLayerInterfaceVersion(
     }
     // SAFETY: loader guarantees `p_version_struct` points to a valid `VkNegotiateLayerInterface`.
     let info = unsafe { &mut *p_version_struct };
-    if info.loader_layer_interface_version >= 2 {
-        info.loader_layer_interface_version = 2;
-        info.pfn_get_instance_proc_addr = Some(vkGetInstanceProcAddr);
-        info.pfn_get_device_proc_addr = Some(vkGetDeviceProcAddr);
-        info.pfn_get_physical_device_proc_addr = std::ptr::null();
+    if info.loader_layer_interface_version < 2 {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
+    info.loader_layer_interface_version = 2;
+    info.pfn_get_instance_proc_addr = Some(vkGetInstanceProcAddr);
+    info.pfn_get_device_proc_addr = Some(vkGetDeviceProcAddr);
+    info.pfn_get_physical_device_proc_addr = std::ptr::null();
     vk::Result::SUCCESS
 }
 
@@ -160,7 +282,9 @@ pub unsafe extern "system" fn vkGetInstanceProcAddr(
     // SAFETY: `p_name` is a valid NUL-terminated Vulkan command name.
     let name = unsafe { CStr::from_ptr(p_name) }.to_bytes();
 
-    // Per Vulkan spec, when `instance == VK_NULL_HANDLE`, only global commands may resolve.
+    // Per Vulkan 1.2+ spec Table 2:
+    // - `instance == VK_NULL_HANDLE` resolves ONLY global commands (`vkGetInstanceProcAddr`, `vkCreateInstance`).
+    // - Non-null `instance` MUST return `NULL` for global commands other than `vkGetInstanceProcAddr`.
     if instance == vk::Instance::null() {
         return match name {
             b"vkGetInstanceProcAddr" => to_void_fn(vkGetInstanceProcAddr as *const c_void),
@@ -170,8 +294,10 @@ pub unsafe extern "system" fn vkGetInstanceProcAddr(
     }
 
     match name {
-        b"vkGetInstanceProcAddr" => return to_void_fn(vkGetInstanceProcAddr as *const c_void),
+        // NOTE: Khronos `loader_create_instance_chain` queries `vkCreateInstance` on layers with a
+        // non-null internal `ptr_instance` handle; the loader trampoline enforces app-facing rules.
         b"vkCreateInstance" => return to_void_fn(layer_create_instance as *const c_void),
+        b"vkGetInstanceProcAddr" => return to_void_fn(vkGetInstanceProcAddr as *const c_void),
         b"vkDestroyInstance" => return to_void_fn(layer_destroy_instance as *const c_void),
         b"vkCreateDevice" => return to_void_fn(layer_create_device as *const c_void),
         b"vkGetDeviceProcAddr" => return to_void_fn(vkGetDeviceProcAddr as *const c_void),
@@ -184,7 +310,6 @@ pub unsafe extern "system" fn vkGetInstanceProcAddr(
     let key = unsafe { dispatch_key(instance) };
     let idata = get_instance(key)?;
 
-    // For optional/Vulkan 1.1+ commands, only intercept when downstream actually supports them.
     // SAFETY: querying downstream `next_gipa` with valid instance and command name.
     let downstream = unsafe { (idata.next_gipa)(instance, p_name) };
     if downstream.is_some() {
@@ -271,28 +396,9 @@ unsafe extern "system" fn layer_create_instance(
 
     // SAFETY: `p_create_info` and its `pNext` chain are guaranteed valid by the Vulkan loader.
     let (instance, key, next_gipa) = unsafe {
-        let mut cur = (*p_create_info).p_next as *mut VkLayerInstanceCreateInfo;
-        let mut found = None;
-        while !cur.is_null() {
-            let info = &mut *cur;
-            if info.s_type == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO
-                && info.function == VK_LAYER_LINK_INFO
-                && !info.p_layer_info.is_null()
-            {
-                let link = &*info.p_layer_info;
-                let Some(next_gipa) = link.pfn_next_get_instance_proc_addr else {
-                    return vk::Result::ERROR_INITIALIZATION_FAILED;
-                };
-                info.p_layer_info = link.p_next;
-                found = Some(next_gipa);
-                break;
-            }
-            cur = info.p_next as *mut VkLayerInstanceCreateInfo;
-        }
-        let Some(next_gipa) = found else {
+        let Some(next_gipa) = advance_instance_link_info((*p_create_info).p_next) else {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         };
-
         let Some(next_create_fn) = next_gipa(vk::Instance::null(), c"vkCreateInstance".as_ptr())
         else {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
@@ -382,32 +488,10 @@ unsafe extern "system" fn layer_create_device(
         .map_or(vk::Instance::null(), |d| d.instance);
 
     // SAFETY: `p_create_info` and its `pNext` link chain are valid per Vulkan loader contract.
-    let (device_handle, dev_key, next_gdpa, requested_qfs) = unsafe {
-        let mut cur = (*p_create_info).p_next as *mut VkLayerDeviceCreateInfo;
-        let mut found = None;
-        while !cur.is_null() {
-            let info = &mut *cur;
-            if info.s_type == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO
-                && info.function == VK_LAYER_LINK_INFO
-                && !info.p_layer_info.is_null()
-            {
-                let link = &*info.p_layer_info;
-                let (Some(next_gipa), Some(next_gdpa)) = (
-                    link.pfn_next_get_instance_proc_addr,
-                    link.pfn_next_get_device_proc_addr,
-                ) else {
-                    return vk::Result::ERROR_INITIALIZATION_FAILED;
-                };
-                info.p_layer_info = link.p_next;
-                found = Some((next_gipa, next_gdpa));
-                break;
-            }
-            cur = info.p_next as *mut VkLayerDeviceCreateInfo;
-        }
-        let Some((next_gipa, next_gdpa)) = found else {
+    let (device_handle, dev_key, next_gdpa, requested_qfs, swapchain_ext_enabled) = unsafe {
+        let Some((next_gipa, next_gdpa)) = advance_device_link_info((*p_create_info).p_next) else {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         };
-
         let Some(next_create_fn) = next_gipa(inst_handle, c"vkCreateDevice".as_ptr()) else {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         };
@@ -427,7 +511,21 @@ unsafe extern "system" fn layer_create_device(
             );
             qfs.extend(qcis.iter().map(|q| q.queue_family_index));
         }
-        (dev, dispatch_key(dev), next_gdpa, qfs)
+
+        let mut has_sc_ext = false;
+        if ci.enabled_extension_count > 0 && !ci.pp_enabled_extension_names.is_null() {
+            let exts = std::slice::from_raw_parts(
+                ci.pp_enabled_extension_names,
+                ci.enabled_extension_count as usize,
+            );
+            for &ext_ptr in exts {
+                if !ext_ptr.is_null() && CStr::from_ptr(ext_ptr).to_bytes() == b"VK_KHR_swapchain" {
+                    has_sc_ext = true;
+                    break;
+                }
+            }
+        }
+        (dev, dispatch_key(dev), next_gdpa, qfs, has_sc_ext)
     };
 
     let mut mem_props = vk::PhysicalDeviceMemoryProperties::default();
@@ -472,10 +570,11 @@ unsafe extern "system" fn layer_create_device(
             next_gdpa(device_handle, name.as_ptr()).map_or(std::ptr::null(), |f| f as *const c_void)
         }
     };
-    // Probe optional device commands so `vkGetDeviceProcAddr` never returns stubs for disabled extensions.
+    // Probe both `ppEnabledExtensionNames` AND downstream `next_gdpa` so disabled extensions never leak hooks.
     // SAFETY: probing downstream `next_gdpa` with valid device handle and static C strings.
     let (has_swapchain, has_get_device_queue2) = unsafe {
-        let sc = next_gdpa(device_handle, c"vkCreateSwapchainKHR".as_ptr()).is_some()
+        let sc = swapchain_ext_enabled
+            && next_gdpa(device_handle, c"vkCreateSwapchainKHR".as_ptr()).is_some()
             && next_gdpa(device_handle, c"vkDestroySwapchainKHR".as_ptr()).is_some()
             && next_gdpa(device_handle, c"vkQueuePresentKHR".as_ptr()).is_some()
             && next_gdpa(device_handle, c"vkGetSwapchainImagesKHR".as_ptr()).is_some()
@@ -515,6 +614,7 @@ unsafe extern "system" fn layer_create_device(
                 config,
                 queue_families: Mutex::new(HashMap::new()),
                 swapchains: Mutex::new(HashMap::new()),
+                retired_semaphores: Mutex::new(Vec::new()),
             }),
         );
     }
@@ -533,20 +633,32 @@ unsafe extern "system" fn layer_destroy_device(
     let key = unsafe { dispatch_key(device) };
     let data = devices().lock().ok().and_then(|mut m| m.remove(&key));
     if let Some(d) = data {
-        let drained: Vec<_> = d
+        let drained: Vec<SwapchainSlot> = d
             .swapchains
             .lock()
-            .map(|mut m| m.drain().map(|(_, v)| v).collect())
-            .unwrap_or_default();
-        for fg_arc in drained {
-            if let Ok(fg_mutex) = Arc::try_unwrap(fg_arc)
-                && let Ok(fg) = fg_mutex.into_inner()
-            {
-                fg.destroy(&d.device);
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        // Per VUID-vkDestroyDevice-device-05137, all queues & WSI presents are idle at device teardown.
+        for slot in drained {
+            if let Some(fg) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                fg.destroy(&d.device, None);
             }
         }
-        // SAFETY: all layer resources on `d.device` have been destroyed before device teardown.
-        unsafe { d.device.destroy_device(p_allocator.as_ref()) };
+        let retired: Vec<vk::Semaphore> = d
+            .retired_semaphores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        // SAFETY: all swapchain presentations on `d.device` are finished at `vkDestroyDevice`.
+        unsafe {
+            for sem in retired {
+                d.device.destroy_semaphore(sem, None);
+            }
+            d.device.destroy_device(p_allocator.as_ref());
+        }
     }
 }
 
@@ -621,14 +733,22 @@ unsafe extern "system" fn layer_create_swapchain_khr(
     let Some(ddata) = get_device(dev_key) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
+    if !ddata.has_swapchain {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    }
 
-    // Zero-overhead passthrough when multiplier <= 1 or extent is zero (minimized window).
-    let want_fg = ddata.config.multiplier > 1
+    // Check ALL eligibility prerequisites UP FRONT before mutating `min_image_count` or `present_mode`!
+    let qf_ok = ddata
+        .queue_family_flags
+        .get(ddata.default_queue_family as usize)
+        .is_some_and(|f| f.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
+    let mut eligible = ddata.config.multiplier > 1
+        && qf_ok
         && modified.image_extent.width > 0
-        && modified.image_extent.height > 0;
-    let mut blit_supported = true;
+        && modified.image_extent.height > 0
+        && modified.image_array_layers == 1;
 
-    if want_fg && let Some(idata) = get_instance(ddata.instance_key) {
+    if eligible && let Some(idata) = get_instance(ddata.instance_key) {
         let mut fmt_props = vk::FormatProperties::default();
         // SAFETY: querying format properties on valid physical device.
         unsafe {
@@ -639,9 +759,10 @@ unsafe extern "system" fn layer_create_swapchain_khr(
             );
         }
         let need_blit = vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST;
-        blit_supported = fmt_props.optimal_tiling_features.contains(need_blit);
+        let blit_ok = fmt_props.optimal_tiling_features.contains(need_blit);
+        eligible = blit_ok && idata.has_surface;
 
-        if idata.has_surface {
+        if eligible {
             let mut caps = vk::SurfaceCapabilitiesKHR::default();
             // SAFETY: querying surface capabilities on valid physical device and surface.
             let rc = unsafe {
@@ -653,13 +774,11 @@ unsafe extern "system" fn layer_create_swapchain_khr(
                     &mut caps,
                 )
             };
-            if rc == vk::Result::SUCCESS {
-                let want_usage =
-                    vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-                if caps.supported_usage_flags.contains(want_usage) {
-                    modified.image_usage |= want_usage;
-                }
-                // Reserve `multiplier - 1` extra swapchain images so generated frames do not starve
+            let want_usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+            if rc != vk::Result::SUCCESS || !caps.supported_usage_flags.contains(want_usage) {
+                eligible = false;
+            } else {
+                modified.image_usage |= want_usage;
                 let extra = modified
                     .min_image_count
                     .saturating_add(ddata.config.multiplier.saturating_sub(1));
@@ -668,58 +787,68 @@ unsafe extern "system" fn layer_create_swapchain_khr(
                 } else {
                     extra
                 };
-            }
 
-            // Query supported surface present modes before changing present_mode
-            let mut pm_count = 0u32;
-            // SAFETY: querying surface present modes count.
-            let rc_pm = unsafe {
-                (idata
-                    .surface_fn
-                    .get_physical_device_surface_present_modes_khr)(
-                    ddata.physical_device,
-                    modified.surface,
-                    &mut pm_count,
-                    std::ptr::null_mut(),
-                )
-            };
-            let mut modes = Vec::new();
-            if rc_pm == vk::Result::SUCCESS && pm_count > 0 {
-                modes.resize(pm_count as usize, vk::PresentModeKHR::FIFO);
-                // SAFETY: querying surface present modes list into allocated vector.
-                let rc_list = unsafe {
+                // Query supported surface present modes AND respect `VkSwapchainPresentModesCreateInfoEXT`
+                let mut pm_count = 0u32;
+                // SAFETY: querying surface present modes count.
+                let rc_pm = unsafe {
                     (idata
                         .surface_fn
                         .get_physical_device_surface_present_modes_khr)(
                         ddata.physical_device,
                         modified.surface,
                         &mut pm_count,
-                        modes.as_mut_ptr(),
+                        std::ptr::null_mut(),
                     )
                 };
-                if rc_list != vk::Result::SUCCESS {
-                    modes.clear();
+                let mut modes = Vec::new();
+                if rc_pm == vk::Result::SUCCESS && pm_count > 0 {
+                    modes.resize(pm_count as usize, vk::PresentModeKHR::FIFO);
+                    // SAFETY: querying surface present modes list into allocated vector.
+                    let rc_list = unsafe {
+                        (idata
+                            .surface_fn
+                            .get_physical_device_surface_present_modes_khr)(
+                            ddata.physical_device,
+                            modified.surface,
+                            &mut pm_count,
+                            modes.as_mut_ptr(),
+                        )
+                    };
+                    if rc_list != vk::Result::SUCCESS {
+                        modes.clear();
+                    }
                 }
-            }
+                // SAFETY: `modified.p_next` is a valid Vulkan `pNext` chain.
+                let compat = unsafe { swapchain_compatible_present_modes(modified.p_next) };
+                if let Some(compat_modes) = compat {
+                    modes.retain(|m| compat_modes.contains(m));
+                }
 
-            if let Some(req) = &ddata.config.present_mode {
-                let desired = match req.as_str() {
-                    "fifo" => Some(vk::PresentModeKHR::FIFO),
-                    "fifo_relaxed" => Some(vk::PresentModeKHR::FIFO_RELAXED),
-                    "mailbox" => Some(vk::PresentModeKHR::MAILBOX),
-                    "immediate" => Some(vk::PresentModeKHR::IMMEDIATE),
-                    _ => None,
-                };
-                if let Some(m) = desired
-                    && modes.contains(&m)
-                {
-                    modified.present_mode = m;
+                if let Some(req) = &ddata.config.present_mode {
+                    let desired = match req.as_str() {
+                        "fifo" => Some(vk::PresentModeKHR::FIFO),
+                        "fifo_relaxed" => Some(vk::PresentModeKHR::FIFO_RELAXED),
+                        "mailbox" => Some(vk::PresentModeKHR::MAILBOX),
+                        "immediate" => Some(vk::PresentModeKHR::IMMEDIATE),
+                        _ => None,
+                    };
+                    if let Some(m) = desired
+                        && modes.contains(&m)
+                    {
+                        modified.present_mode = m;
+                    } else if ddata.config.log_enabled {
+                        eprintln!(
+                            "[rscaling-vk-layer] ignoring unsupported/unknown RSCALING_PRESENT_MODE='{req}'"
+                        );
+                    }
+                } else if modes.contains(&vk::PresentModeKHR::FIFO) {
+                    modified.present_mode = vk::PresentModeKHR::FIFO;
                 }
-            } else if modes.contains(&vk::PresentModeKHR::FIFO) {
-                // Default to FIFO when generating frames so MAILBOX does not discard generated frames before VBlank
-                modified.present_mode = vk::PresentModeKHR::FIFO;
             }
         }
+    } else {
+        eligible = false;
     }
 
     // Call downstream `vkCreateSwapchainKHR` with NO mutex held (prevents re-entrancy deadlocks!)
@@ -757,19 +886,7 @@ unsafe extern "system" fn layer_create_swapchain_khr(
         return res;
     }
 
-    let qf_ok = ddata
-        .queue_family_flags
-        .get(ddata.default_queue_family as usize)
-        .is_some_and(|f| f.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
-
-    if want_fg
-        && !sc_images.is_empty()
-        && blit_supported
-        && qf_ok
-        && modified
-            .image_usage
-            .contains(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
-    {
+    if eligible && !sc_images.is_empty() {
         let img_count = sc_images.len();
         match SwapchainFrameGen::new(
             &ddata.device,
@@ -790,8 +907,19 @@ unsafe extern "system" fn layer_create_swapchain_khr(
                         ddata.config.multiplier
                     );
                 }
-                if let Ok(mut smap) = ddata.swapchains.lock() {
-                    smap.insert(vk::Handle::as_raw(sc), Arc::new(Mutex::new(fg)));
+                let replaced = ddata
+                    .swapchains
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(vk::Handle::as_raw(sc), Arc::new(Mutex::new(Some(fg))));
+                if let Some(old_slot) = replaced
+                    && let Some(old_fg) = old_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    let mut retired = ddata
+                        .retired_semaphores
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    old_fg.destroy(&ddata.device, Some(&mut retired));
                 }
             }
             Err(e) => {
@@ -816,19 +944,31 @@ unsafe extern "system" fn layer_destroy_swapchain_khr(
     let Some(ddata) = get_device(dev_key) else {
         return;
     };
+    if !ddata.has_swapchain {
+        return;
+    }
     let removed = ddata
         .swapchains
         .lock()
-        .ok()
-        .and_then(|mut m| m.remove(&vk::Handle::as_raw(swapchain)));
-    // Wait only on this swapchain's own fences & destroy OUTSIDE all global/device map locks.
-    if let Some(fg_arc) = removed
-        && let Ok(fg_mutex) = Arc::try_unwrap(fg_arc)
-        && let Ok(fg) = fg_mutex.into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&vk::Handle::as_raw(swapchain));
+
+    // Lock per-swapchain Option unconditionally (NEVER leaks even if a concurrent thread held an Arc!)
+    // and destroy GPU images/pipelines/fences while retiring presentation-wait semaphores to `vkDestroyDevice`.
+    if let Some(slot) = removed
+        && let Some(fg) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
     {
-        fg.destroy(&ddata.device);
+        let mut retired = Vec::new();
+        fg.destroy(&ddata.device, Some(&mut retired));
+        if !retired.is_empty() {
+            ddata
+                .retired_semaphores
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(retired);
+        }
     }
-    // SAFETY: layer resources for `swapchain` are freed prior to downstream destroy.
+    // SAFETY: layer resources referencing `swapchain` images are freed prior to downstream destroy.
     unsafe { (ddata.swapchain_fn.destroy_swapchain_khr)(device, swapchain, p_allocator) };
 }
 
@@ -845,6 +985,9 @@ unsafe extern "system" fn layer_queue_present_khr(
     let Some(ddata) = get_device(dev_key) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
+    if !ddata.has_swapchain {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    }
 
     if ddata.config.multiplier <= 1
         || pinfo.swapchain_count != 1
@@ -878,14 +1021,15 @@ unsafe extern "system" fn layer_queue_present_khr(
         (sc, idx_real, sems)
     };
 
-    let fg_arc = ddata
+    let slot_arc = ddata
         .swapchains
         .lock()
         .ok()
         .and_then(|m| m.get(&vk::Handle::as_raw(sc)).cloned());
 
-    let outcome = if let Some(fg_arc) = fg_arc {
-        if let Ok(mut fg) = fg_arc.lock() {
+    let outcome = if let Some(slot_arc) = slot_arc {
+        let mut guard = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(fg) = guard.as_mut() {
             let out = fg.process_present(
                 &ddata.device,
                 &ddata.swapchain_fn,

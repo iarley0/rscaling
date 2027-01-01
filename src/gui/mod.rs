@@ -86,6 +86,7 @@ pub struct RscalingApp {
     pub(crate) bench_results: Vec<(String, f64, f64)>,
     pub(crate) config_text: String,
     pub(crate) vk_layer_status: Result<crate::vk_layer::VkLayerStatus, String>,
+    pub(crate) flatpak_sober_cmd: String,
 }
 
 impl std::fmt::Debug for RscalingApp {
@@ -156,6 +157,7 @@ impl RscalingApp {
         let caps = ZeroCopyCapabilities::probe();
         let portal_status = ScreenCastPortalStatus::probe();
         let vk_layer_status = crate::vk_layer::status();
+        let flatpak_sober_cmd = crate::vk_layer::flatpak_sober_command();
 
         Self {
             engine,
@@ -198,6 +200,7 @@ impl RscalingApp {
             bench_results: Vec::new(),
             config_text,
             vk_layer_status,
+            flatpak_sober_cmd,
         }
     }
 
@@ -229,6 +232,7 @@ impl RscalingApp {
         self.caps = ZeroCopyCapabilities::probe();
         self.portal_status = ScreenCastPortalStatus::probe();
         self.vk_layer_status = crate::vk_layer::status();
+        self.flatpak_sober_cmd = crate::vk_layer::flatpak_sober_command();
         self.status_line = format!(
             "{} janelas, {} monitores, {} adaptadores",
             self.windows.len(),

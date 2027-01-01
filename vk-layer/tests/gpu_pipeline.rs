@@ -136,7 +136,7 @@ fn spirv_framegen_pipeline_synthesizes_midpoint_on_vulkan_gpu() {
         let Ok(entry) = ash::Entry::load() else {
             return;
         };
-        let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 1, 0));
+        let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 0, 0));
         let Ok(instance) = entry.create_instance(
             &vk::InstanceCreateInfo::default().application_info(&app),
             None,
@@ -330,80 +330,84 @@ fn spirv_framegen_pipeline_synthesizes_midpoint_on_vulkan_gpu() {
     assert_eq!(fg.frame_count, 2);
     assert_eq!(fg.gen_count, 1);
 
-    let mut out = vec![0u8; byte_len as usize];
-    // SAFETY: copying `dst_img` to host-coherent staging buffer after queue sync.
-    unsafe {
-        dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
-            .expect("reset readback cb");
-        dev.begin_command_buffer(
-            cb,
-            &vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-        )
-        .expect("begin readback cb");
-        let sub = vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
-        let to_src = [vk::ImageMemoryBarrier::default()
-            .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-            .image(dst_img)
-            .subresource_range(sub)
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
-        dev.cmd_pipeline_barrier(
-            cb,
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &to_src,
-        );
-        let region = [vk::BufferImageCopy {
-            buffer_offset: 0,
-            buffer_row_length: 0,
-            buffer_image_height: 0,
-            image_subresource: vk::ImageSubresourceLayers {
+    let readback_dst = |out: &mut [u8]| {
+        // SAFETY: copying `dst_img` to host-coherent staging buffer after queue sync.
+        unsafe {
+            dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                .expect("reset readback cb");
+            dev.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .expect("begin readback cb");
+            let sub = vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
+                base_mip_level: 0,
+                level_count: 1,
                 base_array_layer: 0,
                 layer_count: 1,
-            },
-            image_offset: vk::Offset3D::default(),
-            image_extent: vk::Extent3D {
-                width: w,
-                height: h,
-                depth: 1,
-            },
-        }];
-        dev.cmd_copy_image_to_buffer(
-            cb,
-            dst_img,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            stg_buf,
-            &region,
-        );
-        dev.end_command_buffer(cb).expect("end readback cb");
-        let cbs = [cb];
-        dev.queue_submit(
-            queue,
-            &[vk::SubmitInfo::default().command_buffers(&cbs)],
-            vk::Fence::null(),
-        )
-        .expect("submit readback");
-        dev.queue_wait_idle(queue).expect("wait readback");
+            };
+            let to_src = [vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .image(dst_img)
+                .subresource_range(sub)
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+            dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_src,
+            );
+            let region = [vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D::default(),
+                image_extent: vk::Extent3D {
+                    width: w,
+                    height: h,
+                    depth: 1,
+                },
+            }];
+            dev.cmd_copy_image_to_buffer(
+                cb,
+                dst_img,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                stg_buf,
+                &region,
+            );
+            dev.end_command_buffer(cb).expect("end readback cb");
+            let cbs = [cb];
+            dev.queue_submit(
+                queue,
+                &[vk::SubmitInfo::default().command_buffers(&cbs)],
+                vk::Fence::null(),
+            )
+            .expect("submit readback");
+            dev.queue_wait_idle(queue).expect("wait readback");
 
-        let ptr = dev
-            .map_memory(stg_mem, 0, byte_len, vk::MemoryMapFlags::empty())
-            .expect("map readback");
-        std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr(), out.len());
-        dev.unmap_memory(stg_mem);
-    }
+            let ptr = dev
+                .map_memory(stg_mem, 0, byte_len, vk::MemoryMapFlags::empty())
+                .expect("map readback");
+            std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr(), out.len());
+            dev.unmap_memory(stg_mem);
+        }
+    };
+
+    let mut out = vec![0u8; byte_len as usize];
+    readback_dst(&mut out);
 
     // Strict motion-compensation checks (a naive 50/50 zero-flow blend yields R~113 at x=33 and R~104 at x=27, failing BOTH!):
     let center_idx = ((32 * w + 42) * 4) as usize;
@@ -431,16 +435,30 @@ fn spirv_framegen_pipeline_synthesizes_midpoint_on_vulkan_gpu() {
         &out[bg_idx..bg_idx + 4]
     );
 
-    // Run a 3rd frame (`box_x = 48`) to verify the second ping-pong bank (`curr_bank = 0`) end-to-end.
+    // Run Frame 2 (`box_x = 48`) and read back pixels to verify the second ping-pong bank (`curr_bank = 0`) end-to-end!
+    // Midpoint between x=36..60 and x=48..72 is x=42..66 (center at x=54, warped left edge at x=45, uncovered trail at x=39).
     let f2 = paint_moving_box(w, h, 48);
     upload_as_present_src(&f2);
     fg.run_offscreen_frame(&dev, queue, src_img, dst_img, 0.5, &cfg)
         .expect("run frame 2");
     assert_eq!(fg.frame_count, 3);
     assert_eq!(fg.gen_count, 2);
+    readback_dst(&mut out);
+    let b0_mid_idx = ((32 * w + 45) * 4) as usize;
+    let b0_trail_idx = ((32 * w + 39) * 4) as usize;
+    assert!(
+        out[b0_mid_idx] > 160,
+        "bank-0 expected motion-warped bright pixel at x=45 (>160), got {:?}",
+        &out[b0_mid_idx..b0_mid_idx + 4]
+    );
+    assert!(
+        out[b0_trail_idx] < 60,
+        "bank-0 expected uncovered dark trailing background at x=39 (<60), got {:?}",
+        &out[b0_trail_idx..b0_trail_idx + 4]
+    );
 
-    fg.destroy(&dev);
-    // SAFETY: `fg.destroy` waited for device idle; freeing all test Vulkan handles in reverse order.
+    fg.destroy(&dev, None);
+    // SAFETY: `fg.destroy` waited for all layer fences and `readback_dst` waited for queue idle; freeing test handles.
     unsafe {
         dev.destroy_command_pool(cmd_pool, None);
         dev.destroy_buffer(stg_buf, None);

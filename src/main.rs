@@ -228,29 +228,14 @@ fn cmd_vk_layer_status() {
     }
 }
 
-fn parse_opt_u32(opts: &[String], flag: &str, default: u32) -> Result<u32, String> {
-    let Some(pos) = opts.iter().position(|a| a == flag) else {
-        return Ok(default);
-    };
-    let val = opts
-        .get(pos + 1)
-        .ok_or_else(|| format!("missing value for {flag}"))?;
-    val.parse::<u32>()
-        .map_err(|_| format!("invalid integer for {flag}: '{val}'"))
-}
-
-fn parse_opt_f32(opts: &[String], flag: &str, default: f32) -> Result<f32, String> {
-    let Some(pos) = opts.iter().position(|a| a == flag) else {
-        return Ok(default);
-    };
-    let val = opts
-        .get(pos + 1)
-        .ok_or_else(|| format!("missing value for {flag}"))?;
-    let parsed = val
+fn parse_f32_in_range(flag: &str, raw: &str, lo: f32, hi: f32) -> Result<f32, String> {
+    let parsed = raw
         .parse::<f32>()
-        .map_err(|_| format!("invalid float for {flag}: '{val}'"))?;
-    if !parsed.is_finite() {
-        return Err(format!("non-finite float for {flag}: '{val}'"));
+        .map_err(|_| format!("invalid float for {flag}: '{raw}'"))?;
+    if !parsed.is_finite() || !(lo..=hi).contains(&parsed) {
+        return Err(format!(
+            "{flag} must be between {lo} and {hi} (got '{raw}')"
+        ));
     }
     Ok(parsed)
 }
@@ -266,13 +251,63 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         .first()
         .ok_or_else(|| "missing command after `--`".to_string())?;
 
-    let mult = parse_opt_u32(opts, "--multiplier", 2)?;
-    if !(1..=8).contains(&mult) {
-        return Err(format!("--multiplier must be between 1 and 8 (got {mult})"));
+    let mut mult: u32 = 2;
+    let mut flow_scale: f32 = 0.5;
+    let mut sharpness: f32 = 0.0;
+    let mut log = false;
+
+    let mut idx = 0;
+    while idx < opts.len() {
+        let arg = &opts[idx];
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        let next_val = |idx: &mut usize, flag: &str| -> Result<&str, String> {
+            if let Some(v) = inline_val {
+                Ok(v)
+            } else {
+                *idx += 1;
+                opts.get(*idx)
+                    .map(String::as_str)
+                    .ok_or_else(|| format!("missing value for {flag}"))
+            }
+        };
+        match flag {
+            "--multiplier" => {
+                let raw = next_val(&mut idx, "--multiplier")?;
+                let parsed = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid integer for --multiplier: '{raw}'"))?;
+                if !(1..=8).contains(&parsed) {
+                    return Err(format!(
+                        "--multiplier must be between 1 and 8 (got {parsed})"
+                    ));
+                }
+                mult = parsed;
+            }
+            "--flow-scale" => {
+                let raw = next_val(&mut idx, "--flow-scale")?;
+                flow_scale = parse_f32_in_range("--flow-scale", raw, 0.25, 1.0)?;
+            }
+            "--sharpness" => {
+                let raw = next_val(&mut idx, "--sharpness")?;
+                sharpness = parse_f32_in_range("--sharpness", raw, 0.0, 1.0)?;
+            }
+            "--log" => {
+                if inline_val.is_some() {
+                    return Err("--log does not take a value".to_string());
+                }
+                log = true;
+            }
+            other => {
+                return Err(format!(
+                    "unknown option for `rscaling run`: '{other}' (expected --multiplier, --flow-scale, --sharpness, --log)"
+                ));
+            }
+        }
+        idx += 1;
     }
-    let flow_scale = parse_opt_f32(opts, "--flow-scale", 0.5)?;
-    let sharpness = parse_opt_f32(opts, "--sharpness", 0.0)?;
-    let log = opts.iter().any(|a| a == "--log");
 
     if let Ok(st) = rscaling::vk_layer::status()
         && !st.is_installed()

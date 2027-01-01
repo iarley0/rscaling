@@ -54,7 +54,10 @@ pub fn find_built_layer_lib() -> Option<PathBuf> {
     {
         let exe_is_debug = dir.file_name().is_some_and(|n| n == "debug");
         if exe_is_debug {
-            // Prefer optimized release `.so` even when invoked via `cargo run`
+            // Prefer optimized release `.so` even when invoked via `cargo run` (also works outside repo root)
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("release").join(LAYER_LIB_NAME));
+            }
             candidates.push(release_local.clone());
             candidates.push(dir.join(LAYER_LIB_NAME));
         } else {
@@ -132,6 +135,7 @@ pub fn install_into(dir: &Path, src_lib: &Path) -> Result<String, String> {
     let tmp_json = dir.join(format!("{LAYER_JSON_NAME}.tmp.{pid}"));
 
     if let Err(e) = fs::copy(src_lib, &tmp_lib) {
+        let _rm = fs::remove_file(&tmp_lib);
         return Err(format!(
             "failed to stage {} -> {}: {e}",
             src_lib.display(),
@@ -148,6 +152,7 @@ pub fn install_into(dir: &Path, src_lib: &Path) -> Result<String, String> {
 
     let manifest = manifest_json(Path::new(PORTABLE_LIB_PATH));
     if let Err(e) = fs::write(&tmp_json, manifest) {
+        let _rm = fs::remove_file(&tmp_json);
         return Err(format!("failed to stage {}: {e}", tmp_json.display()));
     }
     if let Err(e) = fs::rename(&tmp_json, &dst_json) {
