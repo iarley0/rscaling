@@ -1,0 +1,356 @@
+//! Clean-room WGSL compute shaders for GPU-accelerated scaling and LSFG frame generation.
+
+/// Unified spatial scaling compute shader supporting all algorithms discovered in `FUN_1800109b0`.
+///
+/// Mode IDs (`params.algo`):
+/// 0 = Off/Copy, 1 = LS1, 2 = FSR (EASU+RCAS single-dispatch), 3 = NIS, 4 = SGSR,
+/// 5 = Bicubic+CAS, 6 = Anime4K, 7 = Nearest, 8 = xBR, 9 = Sharp Bilinear, 10 = Bilinear.
+pub const SCALE_CS_WGSL: &str = r#"
+struct ScaleParams {
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+    algo: u32,
+    performance: u32,
+    sharpness: f32,
+    _pad: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: ScaleParams;
+@group(0) @binding(1) var<storage, read> src_buf: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst_buf: array<u32>;
+
+fn unpack_rgba(p: u32) -> vec4<f32> {
+    let r = f32(p & 0xFFu) / 255.0;
+    let g = f32((p >> 8u) & 0xFFu) / 255.0;
+    let b = f32((p >> 16u) & 0xFFu) / 255.0;
+    let a = f32((p >> 24u) & 0xFFu) / 255.0;
+    return vec4<f32>(r, g, b, a);
+}
+
+fn pack_rgba(c: vec4<f32>) -> u32 {
+    let r = u32(clamp(c.r, 0.0, 1.0) * 255.0 + 0.5);
+    let g = u32(clamp(c.g, 0.0, 1.0) * 255.0 + 0.5);
+    let b = u32(clamp(c.b, 0.0, 1.0) * 255.0 + 0.5);
+    let a = u32(clamp(c.a, 0.0, 1.0) * 255.0 + 0.5);
+    return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+fn load_clamped(x: i32, y: i32) -> vec3<f32> {
+    let cx = u32(clamp(x, 0, i32(params.in_w) - 1));
+    let cy = u32(clamp(y, 0, i32(params.in_h) - 1));
+    return unpack_rgba(src_buf[cy * params.in_w + cx]).rgb;
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+fn sample_bilinear(fx: f32, fy: f32) -> vec3<f32> {
+    let x = clamp(fx, 0.0, f32(params.in_w - 1u));
+    let y = clamp(fy, 0.0, f32(params.in_h - 1u));
+    let x0 = i32(floor(x));
+    let y0 = i32(floor(y));
+    let tx = x - f32(x0);
+    let ty = y - f32(y0);
+    let c00 = load_clamped(x0, y0);
+    let c10 = load_clamped(x0 + 1, y0);
+    let c01 = load_clamped(x0, y0 + 1);
+    let c11 = load_clamped(x0 + 1, y0 + 1);
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+fn cubic_w(x_in: f32) -> f32 {
+    let x = abs(x_in);
+    if (x < 1.0) {
+        return (1.5 * x - 2.5) * x * x + 1.0;
+    } else if (x < 2.0) {
+        return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+    }
+    return 0.0;
+}
+
+fn sample_bicubic(fx: f32, fy: f32) -> vec3<f32> {
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    var acc = vec3<f32>(0.0);
+    var wsum = 0.0;
+    for (var j: i32 = -1; j <= 2; j = j + 1) {
+        let wy = cubic_w(fy - f32(y0 + j));
+        for (var i: i32 = -1; i <= 2; i = i + 1) {
+            let wx = cubic_w(fx - f32(x0 + i));
+            let w = wx * wy;
+            acc = acc + load_clamped(x0 + i, y0 + j) * w;
+            wsum = wsum + w;
+        }
+    }
+    return acc / max(wsum, 1e-5);
+}
+
+fn sample_cas(fx: f32, fy: f32, sharp: f32) -> vec3<f32> {
+    let c = sample_bicubic(fx, fy);
+    let n = sample_bilinear(fx, fy - 0.75);
+    let s = sample_bilinear(fx, fy + 0.75);
+    let w = sample_bilinear(fx - 0.75, fy);
+    let e = sample_bilinear(fx + 0.75, fy);
+    let mn = min(c, min(min(n, s), min(w, e)));
+    let mx = max(c, max(max(n, s), max(w, e)));
+    let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3<f32>(1e-5)), vec3<f32>(0.0), vec3<f32>(1.0)));
+    let peak = -1.0 / (8.0 - 3.0 * clamp(sharp, 0.0, 1.0));
+    let wt = amp * peak;
+    return ((n + s + w + e) * wt + c) / (vec3<f32>(1.0) + 4.0 * wt);
+}
+
+fn sample_fsr(fx: f32, fy: f32, sharp: f32) -> vec3<f32> {
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let lb = luma(load_clamped(x0, y0));
+    let lc = luma(load_clamped(x0 + 1, y0));
+    let lg = luma(load_clamped(x0, y0 + 1));
+    let lh = luma(load_clamped(x0 + 1, y0 + 1));
+    let g = vec2<f32>((lc - lb) + (lh - lg), (lg - lb) + (lh - lc));
+    let glen = length(g);
+    let dir = select(vec2<f32>(1.0, 0.0), g / glen, glen > 1e-4);
+    let edge = vec2<f32>(-dir.y, dir.x);
+    let aniso = min(glen, 1.0);
+    let s_along = 1.0 + 0.85 * aniso;
+    let s_across = 1.0 - 0.25 * aniso;
+
+    var acc = vec3<f32>(0.0);
+    var wsum = 0.0;
+    var mn = vec3<f32>(1.0);
+    var mx = vec3<f32>(0.0);
+    for (var j: i32 = -1; j <= 2; j = j + 1) {
+        for (var i: i32 = -1; i <= 2; i = i + 1) {
+            let p = vec2<f32>(f32(x0 + i) - fx, f32(y0 + j) - fy);
+            let a = dot(p, edge) / s_along;
+            let b = dot(p, dir) / s_across;
+            let d2 = a * a + b * b;
+            let t = max(1.0 - d2 * 0.25, 0.0);
+            let w = max(1.0 - d2 * 0.5, 0.0) * t * t;
+            let col = load_clamped(x0 + i, y0 + j);
+            acc = acc + col * w;
+            wsum = wsum + w;
+            if (i >= 0 && i <= 1 && j >= 0 && j <= 1) {
+                mn = min(mn, col);
+                mx = max(mx, col);
+            }
+        }
+    }
+    var base = clamp(acc / max(wsum, 1e-5), mn, mx);
+    // RCAS-style adaptive sharpening
+    let n = sample_bilinear(fx, fy - 0.5);
+    let s = sample_bilinear(fx, fy + 0.5);
+    let w = sample_bilinear(fx - 0.5, fy);
+    let e = sample_bilinear(fx + 0.5, fy);
+    let lb2 = luma(n); let ls2 = luma(s); let lw2 = luma(w); let le2 = luma(e); let lc2 = luma(base);
+    let mn_l = min(lc2, min(min(lb2, ls2), min(lw2, le2)));
+    let mx_l = max(lc2, max(max(lb2, ls2), max(lw2, le2)));
+    let headroom = max(min(mn_l, 1.0 - mx_l), 0.0);
+    let lobe_max = 0.18 + 0.30 * clamp(sharp, 0.0, 1.0);
+    let lobe = -clamp(headroom / (mx_l + 1e-4), 0.0, lobe_max);
+    return clamp(((n + s + w + e) * lobe + base) / (1.0 + 4.0 * lobe), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.out_w || gid.y >= params.out_h) {
+        return;
+    }
+
+    let rx = f32(params.in_w) / f32(params.out_w);
+    let ry = f32(params.in_h) / f32(params.out_h);
+    let fx = (f32(gid.x) + 0.5) * rx - 0.5;
+    let fy = (f32(gid.y) + 0.5) * ry - 0.5;
+
+    var color = vec3<f32>(0.0);
+    if (params.algo == 7u || params.algo == 0u) {
+        // Nearest Neighbor / Copy
+        let sx = i32(floor((f32(gid.x) + 0.5) * rx));
+        let sy = i32(floor((f32(gid.y) + 0.5) * ry));
+        color = load_clamped(sx, sy);
+    } else if (params.algo == 10u) {
+        color = sample_bilinear(fx, fy);
+    } else if (params.algo == 9u) {
+        // Sharp bilinear
+        let sx = (f32(gid.x) + 0.5) * rx;
+        let sy = (f32(gid.y) + 0.5) * ry;
+        let ix = floor(sx);
+        let iy = floor(sy);
+        let scx = max(f32(params.out_w) / f32(params.in_w), 1.0);
+        let scy = max(f32(params.out_h) / f32(params.in_h), 1.0);
+        let shx = scx / max(floor(scx), 1.0);
+        let shy = scy / max(floor(scy), 1.0);
+        let u = ix + clamp(((sx - ix) - 0.5) * shx + 0.5, 0.0, 1.0) - 0.5;
+        let v = iy + clamp(((sy - iy) - 0.5) * shy + 0.5, 0.0, 1.0) - 0.5;
+        color = sample_bilinear(u, v);
+    } else if (params.algo == 4u) {
+        // SGSR single-pass contrast-remapped bilinear
+        let x0 = i32(floor(fx));
+        let y0 = i32(floor(fy));
+        let tx = fx - f32(x0);
+        let ty = fy - f32(y0);
+        let c00 = load_clamped(x0, y0);
+        let c10 = load_clamped(x0 + 1, y0);
+        let c01 = load_clamped(x0, y0 + 1);
+        let c11 = load_clamped(x0 + 1, y0 + 1);
+        let l00 = luma(c00); let l10 = luma(c10); let l01 = luma(c01); let l11 = luma(c11);
+        let contrast = clamp(max(max(l00, l10), max(l01, l11)) - min(min(l00, l10), min(l01, l11)), 0.0, 1.0);
+        let es = 1.0 + params.sharpness * 1.5;
+        let wx = clamp(0.5 + (tx - 0.5) * (1.0 + contrast * es), 0.0, 1.0);
+        let wy = clamp(0.5 + (ty - 0.5) * (1.0 + contrast * es), 0.0, 1.0);
+        color = mix(mix(c00, c10, wx), mix(c01, c11, wx), wy);
+    } else if (params.algo == 5u) {
+        // Bicubic + CAS
+        color = sample_cas(fx, fy, params.sharpness);
+    } else if (params.algo == 2u) {
+        // AMD FSR (EASU + RCAS)
+        color = sample_fsr(fx, fy, params.sharpness);
+    } else if (params.algo == 3u) {
+        // NIS directional sharpen over bicubic
+        let base = sample_bicubic(fx, fy);
+        let x0 = i32(floor(fx));
+        let y0 = i32(floor(fy));
+        let gx = luma(load_clamped(x0 + 1, y0)) - luma(load_clamped(x0 - 1, y0));
+        let gy = luma(load_clamped(x0, y0 + 1)) - luma(load_clamped(x0, y0 - 1));
+        let g = vec2<f32>(gx, gy);
+        let mag = length(g);
+        let n = select(vec2<f32>(1.0, 0.0), g / mag, mag > 1e-3);
+        let pos = sample_bilinear(fx + n.x * 0.75, fy + n.y * 0.75);
+        let neg = sample_bilinear(fx - n.x * 0.75, fy - n.y * 0.75);
+        color = base + (base - 0.5 * (pos + neg)) * (params.sharpness * (0.25 + 0.75 * min(mag, 1.0)));
+    } else if (params.algo == 1u) {
+        // LS1 / LS1_P
+        let sh = select(params.sharpness, params.sharpness * 0.65, params.performance != 0u);
+        color = sample_fsr(fx, fy, sh);
+        if (params.performance == 0u) {
+            color = sample_cas(fx, fy, clamp(params.sharpness * 0.7, 0.0, 1.0)) * 0.35 + color * 0.65;
+        }
+    } else if (params.algo == 6u) {
+        // Anime4K-inspired steepest gradient push
+        let c = sample_bilinear(fx, fy);
+        let x0 = i32(floor(fx));
+        let y0 = i32(floor(fy));
+        let n = load_clamped(x0, y0 - 1);
+        let s = load_clamped(x0, y0 + 1);
+        let w = load_clamped(x0 - 1, y0);
+        let e = load_clamped(x0 + 1, y0);
+        let edge = sqrt(pow(luma(e) - luma(w), 2.0) + pow(luma(s) - luma(n), 2.0));
+        let boost = (0.25 + 0.55 * params.sharpness) * clamp(edge, 0.0, 1.0);
+        let avg = 0.25 * (n + s + w + e);
+        color = clamp(c + (c - avg) * boost, min(c, min(min(n, s), min(w, e))), max(c, max(max(n, s), max(w, e))));
+    } else {
+        // xBR-inspired edge blend
+        let sx = i32(floor((f32(gid.x) + 0.5) * rx));
+        let sy = i32(floor((f32(gid.y) + 0.5) * ry));
+        let e = load_clamped(sx, sy);
+        let b = load_clamped(sx, sy - 1);
+        let h = load_clamped(sx, sy + 1);
+        let d = load_clamped(sx - 1, sy);
+        let f = load_clamped(sx + 1, sy);
+        let sub_x = fract((f32(gid.x) + 0.5) * rx) >= 0.5;
+        let sub_y = fract((f32(gid.y) + 0.5) * ry) >= 0.5;
+        let thresh = 0.07;
+        color = e;
+        if (!sub_x && !sub_y && abs(luma(b) - luma(d)) < thresh && abs(luma(b) - luma(f)) > thresh) {
+            color = 0.5 * (e + b);
+        } else if (sub_x && !sub_y && abs(luma(b) - luma(f)) < thresh && abs(luma(b) - luma(d)) > thresh) {
+            color = 0.5 * (e + f);
+        } else if (!sub_x && sub_y && abs(luma(h) - luma(d)) < thresh && abs(luma(h) - luma(f)) > thresh) {
+            color = 0.5 * (e + d);
+        } else if (sub_x && sub_y && abs(luma(h) - luma(f)) < thresh && abs(luma(h) - luma(d)) > thresh) {
+            color = 0.5 * (e + h);
+        }
+    }
+
+    dst_buf[gid.y * params.out_w + gid.x] = pack_rgba(vec4<f32>(color, 1.0));
+}
+"#;
+
+/// GPU optical flow + bidirectional motion-compensated frame synthesis shader (LSFG).
+pub const LSFG_SYNTH_WGSL: &str = r#"
+struct LsfgParams {
+    w: u32,
+    h: u32,
+    grid_w: u32,
+    grid_h: u32,
+    block_size: u32,
+    t: f32,
+    ui_threshold: f32,
+    _pad: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: LsfgParams;
+@group(0) @binding(1) var<storage, read> prev_buf: array<u32>;
+@group(0) @binding(2) var<storage, read> curr_buf: array<u32>;
+@group(0) @binding(3) var<storage, read> flow_buf: array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read_write> out_buf: array<u32>;
+
+fn unpack_rgb(p: u32) -> vec3<f32> {
+    return vec3<f32>(
+        f32(p & 0xFFu) / 255.0,
+        f32((p >> 8u) & 0xFFu) / 255.0,
+        f32((p >> 16u) & 0xFFu) / 255.0,
+    );
+}
+
+fn pack_rgba(c: vec3<f32>) -> u32 {
+    let r = u32(clamp(c.r, 0.0, 1.0) * 255.0 + 0.5);
+    let g = u32(clamp(c.g, 0.0, 1.0) * 255.0 + 0.5);
+    let b = u32(clamp(c.b, 0.0, 1.0) * 255.0 + 0.5);
+    return r | (g << 8u) | (b << 16u) | 0xFF000000u;
+}
+
+fn sample_buf(buf_is_curr: bool, fx: f32, fy: f32) -> vec3<f32> {
+    let x = clamp(fx, 0.0, f32(params.w - 1u));
+    let y = clamp(fy, 0.0, f32(params.h - 1u));
+    let x0 = u32(floor(x));
+    let y0 = u32(floor(y));
+    let x1 = min(x0 + 1u, params.w - 1u);
+    let y1 = min(y0 + 1u, params.h - 1u);
+    let tx = x - f32(x0);
+    let ty = y - f32(y0);
+    var p00: vec3<f32>; var p10: vec3<f32>; var p01: vec3<f32>; var p11: vec3<f32>;
+    if (buf_is_curr) {
+        p00 = unpack_rgb(curr_buf[y0 * params.w + x0]);
+        p10 = unpack_rgb(curr_buf[y0 * params.w + x1]);
+        p01 = unpack_rgb(curr_buf[y1 * params.w + x0]);
+        p11 = unpack_rgb(curr_buf[y1 * params.w + x1]);
+    } else {
+        p00 = unpack_rgb(prev_buf[y0 * params.w + x0]);
+        p10 = unpack_rgb(prev_buf[y0 * params.w + x1]);
+        p01 = unpack_rgb(prev_buf[y1 * params.w + x0]);
+        p11 = unpack_rgb(prev_buf[y1 * params.w + x1]);
+    }
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.w || gid.y >= params.h) {
+        return;
+    }
+    let idx = gid.y * params.w + gid.x;
+    let prev_c = unpack_rgb(prev_buf[idx]);
+    let curr_c = unpack_rgb(curr_buf[idx]);
+
+    // Fast static UI detection check
+    let diff = abs(prev_c.r - curr_c.r) + abs(prev_c.g - curr_c.g) + abs(prev_c.b - curr_c.b);
+    if (diff < params.ui_threshold * 0.04) {
+        out_buf[idx] = pack_rgba(curr_c);
+        return;
+    }
+
+    let gx = min(gid.x / params.block_size, params.grid_w - 1u);
+    let gy = min(gid.y / params.block_size, params.grid_h - 1u);
+    let mv = flow_buf[gy * params.grid_w + gx];
+    let fx = f32(gid.x);
+    let fy = f32(gid.y);
+    let t = params.t;
+    let inv_t = 1.0 - t;
+    let p_prev = sample_buf(false, fx - mv.x * t, fy - mv.y * t);
+    let p_curr = sample_buf(true, fx + mv.x * inv_t, fy + mv.y * inv_t);
+    out_buf[idx] = pack_rgba(mix(p_prev, p_curr, t));
+}
+"#;

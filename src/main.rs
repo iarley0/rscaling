@@ -1,0 +1,369 @@
+use std::env;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use rscaling::capture::{CaptureBackend, SyntheticCapture};
+use rscaling::config::Config;
+use rscaling::engine::LosslessEngine;
+use rscaling::frame::RgbaFrame;
+use rscaling::linux_capture;
+use rscaling::profiles::ProfileStore;
+use rscaling::scalers::{ScaleParams, scale_frame};
+use rscaling::settings::{Anime4kTier, FrameGenVersion, ScalingType, Settings};
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        #[cfg(feature = "gui")]
+        {
+            if let Err(e) = rscaling::gui::run_gui() {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            print_help();
+            return;
+        }
+    }
+
+    match args[0].as_str() {
+        "gui" => {
+            #[cfg(feature = "gui")]
+            {
+                if let Err(e) = rscaling::gui::run_gui() {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(feature = "gui"))]
+            {
+                eprintln!("error: built without 'gui' feature");
+                std::process::exit(1);
+            }
+        }
+        "info" => cmd_info(),
+        "windows" => cmd_windows(),
+        "displays" => cmd_displays(),
+        "profiles" => cmd_profiles(),
+        "config" => cmd_config(&args[1..]),
+        "capture" => {
+            if let Err(e) = cmd_capture(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "scale" => {
+            if let Err(e) = cmd_scale(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "bench" => cmd_bench(&args[1..]),
+        "demo-lsfg" => {
+            if let Err(e) = cmd_demo_lsfg(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "-h" | "--help" | "help" => print_help(),
+        other => {
+            eprintln!("unknown subcommand: {other}");
+            print_help();
+            std::process::exit(1);
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "rscaling — Clean-room Rust rewrite of Lossless Scaling (GPU + Linux capture + egui GUI)\n\
+         \n\
+         USAGE:\n\
+         \trscaling                     Launch desktop GUI (eframe/egui)\n\
+         \trscaling gui                 Launch desktop GUI (eframe/egui)\n\
+         \trscaling info                Show engine, GPU adapters, and displays\n\
+         \trscaling windows             List open Wayland/Hyprland or X11 windows\n\
+         \trscaling displays            List connected displays and refresh rates\n\
+         \trscaling profiles            Show saved profiles JSON path and entries\n\
+         \trscaling config [--file <p>] Show/validate config.ini\n\
+         \trscaling capture --output <path.png|jpg|webp|ppm> [--window <index>]\n\
+         \trscaling scale --algo <name> [--factor <f>] [--sharpness <f>] [--gpu] [--input <img|ppm>] [--output <img|ppm>]\n\
+         \trscaling bench [--width <w>] [--height <h>] [--factor <f>] [--iters <n>] [--gpu]\n\
+         \trscaling demo-lsfg [--multiplier <n>] [--output-dir <dir>] [--gpu]\n\
+         \n\
+         ALGORITHMS:\n\
+         \tnearest, bilinear, sharp-bilinear, bicubic-cas, fsr, nis, sgsr, ls1, anime4k, xbr"
+    );
+}
+
+fn cmd_info() {
+    let engine = LosslessEngine::default();
+    println!("rscaling v{}", env!("CARGO_PKG_VERSION"));
+    println!("Target architecture: Lossless Scaling 3.3.0.0 (clean-room Rust)");
+    println!("GPU Adapters: {:?}", engine.get_adapter_names());
+    println!("Displays: {:?}", engine.get_display_names());
+    println!("Refresh rate: {:.1} Hz", engine.get_dwm_refresh_rate());
+    println!("Features: gpu={} gui={}", cfg!(feature = "gpu"), cfg!(feature = "gui"));
+    println!("Scaling algorithms (10): nearest, bilinear, sharp-bilinear, bicubic-cas, fsr, nis, sgsr, ls1 (+ls1_p), anime4k (S/M/L/VL/UL), xbr");
+    println!("Frame generation: LSFG 1/2/3/4 (Fixed 2x..20x & Adaptive target FPS, UI mask, optical flow)");
+    println!("C ABI exports (11): Init, UnInit, Activate, ApplySettings, GetAdapterNames, GetDisplayNames, GetDwmRefreshRate, GetForegroundWindowEx, IsWindowsBuildAtLeast, SetDriverSettings, SetWindowsSettings");
+}
+
+fn cmd_windows() {
+    let wins = linux_capture::list_windows();
+    if wins.is_empty() {
+        println!("No mapped windows found.");
+        return;
+    }
+    for (i, w) in wins.iter().enumerate() {
+        println!(
+            "[{i:2}] {} ({}x{} @ {},{}) [{}] — {}",
+            w.title, w.width, w.height, w.x, w.y, w.backend, w.app_class
+        );
+    }
+}
+
+fn cmd_displays() {
+    for d in linux_capture::list_displays() {
+        println!("{} — {}x{} @ {:.2} Hz", d.name, d.width, d.height, d.refresh_hz);
+    }
+}
+
+fn cmd_profiles() {
+    let path = ProfileStore::default_path();
+    let store = ProfileStore::load_or_default(&path);
+    println!("Profiles path: {}", path.display());
+    for (i, p) in store.profiles.iter().enumerate() {
+        let marker = if i == store.active_index { "*" } else { " " };
+        println!(
+            "{marker} [{i}] {} — {:?} x{:.2}, LSFG {:?} (hotkey: {})",
+            p.name, p.scaling_type, p.scale_factor, p.frame_gen_version, store.hotkey
+        );
+    }
+}
+
+fn cmd_capture(args: &[String]) -> Result<(), String> {
+    let out = flag_value(args, "--output").ok_or_else(|| "missing --output <path>".to_string())?;
+    let win_idx: Option<usize> = flag_value(args, "--window").and_then(|s| s.parse().ok());
+    let wins = linux_capture::list_windows();
+    let target = win_idx.and_then(|i| wins.get(i));
+    let frame = linux_capture::capture_once(target)?;
+    frame.save_image(&out)?;
+    println!("Captured {}x{} -> {out}", frame.width, frame.height);
+    Ok(())
+}
+
+fn cmd_config(args: &[String]) {
+    let path = flag_value(args, "--file");
+    let cfg = if let Some(p) = path {
+        match Config::load_from_file(&p) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed to load {p}: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        Config::default()
+    };
+    print!("{}", cfg.to_ini());
+}
+
+fn cmd_scale(args: &[String]) -> Result<(), String> {
+    let algo_name = flag_value(args, "--algo").unwrap_or_else(|| "ls1".to_string());
+    let algo = ScalingType::from_name(&algo_name)
+        .ok_or_else(|| format!("unknown scaling algorithm: {algo_name}"))?;
+    let factor: f32 = flag_value(args, "--factor")
+        .unwrap_or_else(|| "2.0".to_string())
+        .parse()
+        .map_err(|_| "invalid --factor".to_string())?;
+    let sharpness: f32 = flag_value(args, "--sharpness")
+        .unwrap_or_else(|| "0.5".to_string())
+        .parse()
+        .map_err(|_| "invalid --sharpness".to_string())?;
+    let use_gpu = args.iter().any(|a| a == "--gpu");
+
+    let src = if let Some(input) = flag_value(args, "--input") {
+        RgbaFrame::load_image(input)?
+    } else {
+        RgbaFrame::synthetic_scene(320, 180, 0)
+    };
+
+    let mut params = ScaleParams::from_factor(&src, factor, sharpness);
+    params.anime4k_tier = Anime4kTier::Medium;
+
+    let t0 = Instant::now();
+    let dst = if use_gpu {
+        #[cfg(feature = "gpu")]
+        {
+            let ctx = rscaling::gpu::GpuContext::new()?;
+            ctx.scale_frame(&src, algo, params.out_width, params.out_height, params.sharpness, false)?
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            scale_frame(&src, algo, &params)
+        }
+    } else {
+        scale_frame(&src, algo, &params)
+    };
+    let elapsed = t0.elapsed();
+
+    println!(
+        "{} ({}): {}x{} -> {}x{} in {:.2} ms",
+        algo.display_name(),
+        if use_gpu { "GPU" } else { "CPU" },
+        src.width,
+        src.height,
+        dst.width,
+        dst.height,
+        elapsed.as_secs_f64() * 1000.0
+    );
+
+    if let Some(output) = flag_value(args, "--output") {
+        dst.save_image(&output)?;
+        println!("Saved {output}");
+    }
+    Ok(())
+}
+
+fn cmd_bench(args: &[String]) {
+    let width: usize = flag_value(args, "--width")
+        .unwrap_or_else(|| "320".to_string())
+        .parse()
+        .unwrap_or(320);
+    let height: usize = flag_value(args, "--height")
+        .unwrap_or_else(|| "180".to_string())
+        .parse()
+        .unwrap_or(180);
+    let factor: f32 = flag_value(args, "--factor")
+        .unwrap_or_else(|| "2.0".to_string())
+        .parse()
+        .unwrap_or(2.0);
+    let iters: usize = flag_value(args, "--iters")
+        .unwrap_or_else(|| "3".to_string())
+        .parse()
+        .unwrap_or(3)
+        .max(1);
+    let use_gpu = args.iter().any(|a| a == "--gpu");
+
+    let src = RgbaFrame::synthetic_scene(width, height, 0);
+    let out_w = ((width as f32 * factor).round() as usize).max(1);
+    let out_h = ((height as f32 * factor).round() as usize).max(1);
+
+    #[cfg(feature = "gpu")]
+    let gpu = if use_gpu {
+        match rscaling::gpu::GpuContext::new() {
+            Ok(g) => {
+                println!("GPU Adapter: {} ({})", g.adapter_name, g.backend_name);
+                Some(g)
+            }
+            Err(e) => {
+                eprintln!("GPU unavailable ({e}), falling back to CPU");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    println!(
+        "Benchmark: {width}x{height} -> {out_w}x{out_h} ({iters} iters each, {})",
+        if use_gpu { "GPU wgpu" } else { "CPU reference" }
+    );
+
+    let algos = [
+        (ScalingType::NearestNeighbor, false, Anime4kTier::Small),
+        (ScalingType::Bilinear, false, Anime4kTier::Small),
+        (ScalingType::SharpBilinear, false, Anime4kTier::Small),
+        (ScalingType::BicubicCas, false, Anime4kTier::Small),
+        (ScalingType::Sgsr, false, Anime4kTier::Small),
+        (ScalingType::Fsr, false, Anime4kTier::Small),
+        (ScalingType::Nis, false, Anime4kTier::Small),
+        (ScalingType::Ls1, true, Anime4kTier::Small),
+        (ScalingType::Ls1, false, Anime4kTier::Small),
+        (ScalingType::Anime4k, false, Anime4kTier::Small),
+        (ScalingType::Xbr, false, Anime4kTier::Small),
+    ];
+
+    for (algo, perf, tier) in algos {
+        let params = ScaleParams {
+            out_width: out_w,
+            out_height: out_h,
+            sharpness: 0.5,
+            performance: perf,
+            anime4k_tier: tier,
+        };
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            #[cfg(feature = "gpu")]
+            if let Some(g) = &gpu {
+                let _ = g.scale_frame(&src, algo, out_w, out_h, 0.5, perf);
+                continue;
+            }
+            let _ = scale_frame(&src, algo, &params);
+        }
+        let avg_ms = (t0.elapsed().as_secs_f64() * 1000.0) / iters as f64;
+        let label = if algo == ScalingType::Ls1 && perf {
+            "LS1_P"
+        } else {
+            algo.display_name()
+        };
+        println!("  {label:<22} {avg_ms:7.2} ms/frame");
+    }
+}
+
+fn cmd_demo_lsfg(args: &[String]) -> Result<(), String> {
+    let mult: u32 = flag_value(args, "--multiplier")
+        .unwrap_or_else(|| "2".to_string())
+        .parse()
+        .unwrap_or(2)
+        .clamp(2, 4);
+    let out_dir = flag_value(args, "--output-dir").map(PathBuf::from);
+    let use_gpu = args.iter().any(|a| a == "--gpu");
+
+    let mut engine = LosslessEngine::default();
+    engine.init(None);
+    if use_gpu {
+        let name = engine.enable_gpu()?;
+        println!("Using GPU: {name}");
+    }
+    let mut settings = Settings::default();
+    settings.scaling_type = ScalingType::Fsr;
+    settings.scale_factor = 1.5;
+    settings.frame_gen_version = FrameGenVersion::Lsfg4;
+    settings.lsfg_multiplier = mult;
+    settings.show_fps = true;
+    engine.apply_settings(settings);
+    engine.activate(0);
+
+    let mut cap = SyntheticCapture::new(256, 144, 60.0, Some(4));
+    let mut frame_idx = 0usize;
+    let t0 = Instant::now();
+    while let Some(frame) = cap.acquire_next_frame() {
+        let outs = engine.process_frame(frame);
+        for out in outs {
+            if let Some(dir) = &out_dir {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("failed to create output dir: {e}"))?;
+                let p = dir.join(format!("frame_{frame_idx:03}.png"));
+                out.save_image(&p)?;
+            }
+            frame_idx += 1;
+        }
+    }
+    println!(
+        "LSFG4 {mult}x demo complete ({}): 4 captured -> {frame_idx} output frames in {:.2} ms",
+        if use_gpu { "GPU" } else { "CPU" },
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].clone())
+}
