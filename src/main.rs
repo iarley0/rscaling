@@ -44,6 +44,23 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "ctl" => {
+            if let Err(e) = cmd_ctl(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "bind-hotkey" => {
+            let mods = flag_value(&args[1..], "--mods").unwrap_or_else(|| "CTRL ALT".to_string());
+            let key = flag_value(&args[1..], "--key").unwrap_or_else(|| "S".to_string());
+            match rscaling::hotkey::register_hyprland_bind(&mods, &key) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "info" => cmd_info(),
         "windows" => cmd_windows(),
         "displays" => cmd_displays(),
@@ -88,6 +105,8 @@ fn print_help() {
          \trscaling windows             List open Wayland/Hyprland or X11 windows\n\
          \trscaling displays            List connected displays and refresh rates\n\
          \trscaling profiles            Show saved profiles JSON path and entries\n\
+         \trscaling ctl <cmd>           Send global IPC command (toggle|start|stop|overlay|quit)\n\
+         \trscaling bind-hotkey [--mods <m>] [--key <k>]  Register Hyprland global keybind\n\
          \trscaling config [--file <p>] Show/validate config.ini\n\
          \trscaling capture --output <path.png|jpg|webp|ppm> [--window <index>]\n\
          \trscaling scale --algo <name> [--factor <f>] [--sharpness <f>] [--gpu] [--input <img|ppm>] [--output <img|ppm>]\n\
@@ -106,10 +125,24 @@ fn cmd_info() {
     println!("GPU Adapters: {:?}", engine.get_adapter_names());
     println!("Displays: {:?}", engine.get_display_names());
     println!("Refresh rate: {:.1} Hz", engine.get_dwm_refresh_rate());
+    let caps = rscaling::capture_stream::ZeroCopyCapabilities::probe();
+    println!("Zero-copy capture: {} (pipewire={}, portal={}, drm={})", caps.active_strategy, caps.pipewire_lib, caps.xdg_desktop_portal, caps.drm_render_node);
+    println!("IPC socket: {}", rscaling::hotkey::default_socket_path().display());
     println!("Features: gpu={} gui={}", cfg!(feature = "gpu"), cfg!(feature = "gui"));
     println!("Scaling algorithms (10): nearest, bilinear, sharp-bilinear, bicubic-cas, fsr, nis, sgsr, ls1 (+ls1_p), anime4k (S/M/L/VL/UL), xbr");
     println!("Frame generation: LSFG 1/2/3/4 (Fixed 2x..20x & Adaptive target FPS, UI mask, optical flow)");
     println!("C ABI exports (11): Init, UnInit, Activate, ApplySettings, GetAdapterNames, GetDisplayNames, GetDwmRefreshRate, GetForegroundWindowEx, IsWindowsBuildAtLeast, SetDriverSettings, SetWindowsSettings");
+}
+
+fn cmd_ctl(args: &[String]) -> Result<(), String> {
+    let raw = args
+        .first()
+        .ok_or_else(|| "usage: rscaling ctl <toggle|start|stop|overlay|quit>".to_string())?;
+    let cmd = rscaling::hotkey::ControlCommand::parse(raw)
+        .ok_or_else(|| format!("unknown IPC command: {raw}"))?;
+    let resp = rscaling::hotkey::send_command(cmd)?;
+    println!("{resp}");
+    Ok(())
 }
 
 fn cmd_windows() {

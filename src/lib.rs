@@ -1,6 +1,8 @@
 pub mod c_api;
 pub mod capture;
+pub mod capture_stream;
 pub mod config;
+pub mod cursor;
 pub mod engine;
 pub mod fps;
 pub mod frame;
@@ -8,6 +10,7 @@ pub mod frame;
 pub mod gpu;
 #[cfg(feature = "gui")]
 pub mod gui;
+pub mod hotkey;
 pub mod linux_capture;
 pub mod lsfg;
 pub mod profiles;
@@ -253,12 +256,42 @@ show_captured = 1\n";
         assert_eq!(out.width, 128);
         assert_eq!(out.height, 72);
 
+        // Zero-readback texture dispatch test
+        let target = gpu.create_output_target(128, 72);
+        gpu.scale_into_texture(&target, &src, ScalingType::Ls1, 0.5, false);
+
+        // Full GPU multi-mip optical flow + LSFG synthesis test
         let curr = RgbaFrame::synthetic_scene(64, 36, 4);
-        let flow = OpticalFlowField::estimate(&src, &curr, 16, 8);
-        let mid = gpu
-            .lsfg_synthesize(&src, &curr, &flow, 0.5, 0.5)
-            .expect("GPU LSFG synth failed");
-        assert_eq!(mid.width, 64);
-        assert_eq!(mid.height, 36);
+        let mid_full = gpu
+            .lsfg_full_gpu(&src, &curr, 16, 0.5, 0.5)
+            .expect("GPU full LSFG optical flow + synth failed");
+        assert_eq!(mid_full.width, 64);
+        assert_eq!(mid_full.height, 36);
+    }
+
+    #[test]
+    fn capture_stream_synthetic_delivers_frames() {
+        let mut stream = capture_stream::CaptureStream::start(None, true);
+        let mut got = false;
+        for _ in 0..20 {
+            if let Some(f) = stream.try_take_latest() {
+                assert_eq!(f.frame.width, 320);
+                assert_eq!(f.frame.height, 180);
+                got = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        stream.stop();
+        assert!(got, "CaptureStream did not yield a synthetic frame");
+    }
+
+    #[test]
+    fn zero_copy_probe_and_cursor_overlay_work() {
+        let caps = capture_stream::ZeroCopyCapabilities::probe();
+        assert!(!caps.active_strategy.is_empty());
+        let mut f = RgbaFrame::new(32, 32);
+        cursor::draw_scaled_cursor(&mut f, 4, 4, 2);
+        assert_eq!(f.get_rgba(4, 4), [0, 0, 0, 255]);
     }
 }

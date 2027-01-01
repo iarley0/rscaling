@@ -1,11 +1,14 @@
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureId, TextureOptions, Vec2};
 
-use crate::capture::{CaptureBackend, CapturedFrame, SyntheticCapture};
+use crate::capture_stream::{CaptureStream, ZeroCopyCapabilities};
 use crate::config::Config;
+use crate::cursor;
 use crate::engine::LosslessEngine;
 use crate::frame::RgbaFrame;
+use crate::gpu::{GpuContext, GpuOutputTarget};
+use crate::hotkey::{ControlCommand, HotkeyServer};
 use crate::linux_capture::{self, DisplayInfo, WindowInfo};
 use crate::profiles::ProfileStore;
 use crate::settings::{
@@ -32,14 +35,19 @@ pub struct RscalingApp {
     selected_window: Option<usize>,
     displays: Vec<DisplayInfo>,
     adapters: Vec<String>,
+    caps: ZeroCopyCapabilities,
     use_synthetic: bool,
-    synthetic_cap: SyntheticCapture,
+    capture_stream: Option<CaptureStream>,
+    hotkey_server: Option<HotkeyServer>,
     live_running: bool,
+    overlay_open: bool,
     fullscreen_overlay: bool,
     preview_tex: Option<TextureHandle>,
+    zero_copy_gpu: Option<GpuContext>,
+    zero_copy_target: Option<GpuOutputTarget>,
+    zero_copy_tex_id: Option<TextureId>,
     last_frame_ms: f64,
     last_output_size: (usize, usize),
-    last_frame_time: Instant,
     status_line: String,
     bench_results: Vec<(String, f64, f64)>,
     config_text: String,
@@ -59,17 +67,39 @@ impl RscalingApp {
         engine.init(None);
         engine.apply_settings(store.active().to_settings());
 
+        // Share eframe's wgpu device & queue for true zero-readback texture presentation!
+        let mut zero_copy_gpu = None;
         let mut status_line = "Pronto".to_string();
-        if store.use_gpu {
+        if let Some(rs) = &cc.wgpu_render_state {
+            let info = rs.adapter.get_info();
+            let shared = GpuContext::from_device(
+                rs.device.clone(),
+                rs.queue.clone(),
+                info.name.clone(),
+                format!("{:?}", info.backend),
+            );
+            status_line = format!("GPU zero-readback ativa: {} ({:?})", info.name, info.backend);
+            zero_copy_gpu = Some(shared);
+            engine.use_gpu = store.use_gpu;
+        } else if store.use_gpu {
             match engine.enable_gpu() {
                 Ok(name) => status_line = format!("GPU ativa: {name}"),
                 Err(e) => status_line = format!("Modo CPU (GPU indisponível: {e})"),
             }
         }
 
+        let hotkey_server = match HotkeyServer::start() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                status_line = format!("{status_line} | IPC off: {e}");
+                None
+            }
+        };
+
         let windows = linux_capture::list_windows();
         let displays = linux_capture::list_displays();
         let adapters = engine.get_adapter_names();
+        let caps = ZeroCopyCapabilities::probe();
 
         Self {
             engine,
@@ -82,14 +112,19 @@ impl RscalingApp {
             selected_window: None,
             displays,
             adapters,
+            caps,
             use_synthetic: true,
-            synthetic_cap: SyntheticCapture::new(320, 180, 60.0, None),
+            capture_stream: None,
+            hotkey_server,
             live_running: false,
+            overlay_open: false,
             fullscreen_overlay: false,
             preview_tex: None,
+            zero_copy_gpu,
+            zero_copy_target: None,
+            zero_copy_tex_id: None,
             last_frame_ms: 0.0,
             last_output_size: (0, 0),
-            last_frame_time: Instant::now(),
             status_line,
             bench_results: Vec::new(),
             config_text,
@@ -109,6 +144,7 @@ impl RscalingApp {
         self.windows = linux_capture::list_windows();
         self.displays = linux_capture::list_displays();
         self.adapters = self.engine.get_adapter_names();
+        self.caps = ZeroCopyCapabilities::probe();
         self.status_line = format!(
             "{} janelas, {} monitores, {} adaptadores",
             self.windows.len(),
@@ -117,39 +153,149 @@ impl RscalingApp {
         );
     }
 
+    fn start_capture_stream(&mut self) {
+        let target = if self.use_synthetic {
+            None
+        } else {
+            self.selected_window.and_then(|i| self.windows.get(i).cloned())
+        };
+        self.capture_stream = Some(CaptureStream::start(target, self.use_synthetic));
+    }
+
     fn toggle_live(&mut self, ctx: &egui::Context) {
         self.live_running = !self.live_running;
         self.engine.activate(0);
         if self.live_running {
+            self.start_capture_stream();
             self.active_tab = ActiveTab::Preview;
-            self.status_line = "Escalonamento em tempo real ativo".to_string();
+            self.status_line = "Escalonamento em tempo real ativo (stream assíncrono)".to_string();
         } else {
+            self.capture_stream = None;
             self.fullscreen_overlay = false;
+            self.overlay_open = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             self.status_line = "Escalonamento pausado".to_string();
         }
+        cursor::apply_cursor_settings(
+            ctx,
+            self.engine.settings.hide_cursor,
+            self.engine.settings.clip_cursor,
+            self.live_running,
+        );
     }
 
-    fn step_pipeline(&mut self, ctx: &egui::Context) {
-        let cap_frame = if self.use_synthetic {
-            self.synthetic_cap.acquire_next_frame()
+    fn handle_ipc(&mut self, ctx: &egui::Context) {
+        let Some(server) = &self.hotkey_server else {
+            return;
+        };
+        let cmds = server.poll();
+        for cmd in cmds {
+            match cmd {
+                ControlCommand::Toggle => self.toggle_live(ctx),
+                ControlCommand::Start => {
+                    if !self.live_running {
+                        self.toggle_live(ctx);
+                    }
+                }
+                ControlCommand::Stop => {
+                    if self.live_running {
+                        self.toggle_live(ctx);
+                    }
+                }
+                ControlCommand::Overlay => {
+                    self.overlay_open = !self.overlay_open;
+                    self.status_line = if self.overlay_open {
+                        "Overlay borderless click-through aberto".to_string()
+                    } else {
+                        "Overlay fechado".to_string()
+                    };
+                }
+                ControlCommand::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn step_pipeline(&mut self, ctx: &egui::Context, eframe_frame: &mut eframe::Frame) {
+        let cap_frame = if let Some(stream) = &self.capture_stream {
+            stream.try_take_latest()
         } else {
-            let target = self.selected_window.and_then(|i| self.windows.get(i));
-            linux_capture::capture_once(target).ok().map(|frame| CapturedFrame {
+            let target = if self.use_synthetic {
+                None
+            } else {
+                self.selected_window.and_then(|i| self.windows.get(i))
+            };
+            let frame_res = if self.use_synthetic {
+                Ok(RgbaFrame::synthetic_scene(320, 180, 0))
+            } else {
+                linux_capture::capture_once(target)
+            };
+            frame_res.ok().map(|frame| crate::capture::CapturedFrame {
                 frame,
-                timestamp_s: self.last_frame_time.elapsed().as_secs_f64(),
+                timestamp_s: 0.0,
             })
         };
 
         let Some(captured) = cap_frame else {
-            self.status_line = "Falha na captura de frame".to_string();
             return;
         };
 
         let t0 = Instant::now();
+        let out_w = ((captured.frame.width as f32 * self.engine.settings.scale_factor.max(0.1))
+            .round() as u32)
+            .max(1);
+        let out_h = ((captured.frame.height as f32 * self.engine.settings.scale_factor.max(0.1))
+            .round() as u32)
+            .max(1);
+
+        // Zero-readback GPU texture path when sharing eframe's wgpu RenderState
+        if self.engine.use_gpu
+            && let (Some(gpu), Some(rs)) = (&self.zero_copy_gpu, eframe_frame.wgpu_render_state())
+        {
+            let need_realloc = self
+                .zero_copy_target
+                .as_ref()
+                .is_none_or(|t| t.width != out_w || t.height != out_h);
+            if need_realloc {
+                let target = gpu.create_output_target(out_w, out_h);
+                let mut renderer = rs.renderer.write();
+                let tex_id = match self.zero_copy_tex_id {
+                    Some(id) => {
+                        renderer.update_egui_texture_from_wgpu_texture(
+                            &rs.device,
+                            &target.view,
+                            wgpu::FilterMode::Linear,
+                            id,
+                        );
+                        id
+                    }
+                    None => renderer.register_native_texture(
+                        &rs.device,
+                        &target.view,
+                        wgpu::FilterMode::Linear,
+                    ),
+                };
+                self.zero_copy_target = Some(target);
+                self.zero_copy_tex_id = Some(tex_id);
+            }
+            if let Some(target) = &self.zero_copy_target {
+                gpu.scale_into_texture(
+                    target,
+                    &captured.frame,
+                    self.engine.settings.scaling_type,
+                    self.engine.settings.sharpness,
+                    self.engine.settings.performance_mode,
+                );
+                self.last_frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.last_output_size = (out_w as usize, out_h as usize);
+                return;
+            }
+        }
+
+        // Fallback: CPU or readback GPU pipeline
         let outputs = self.engine.process_frame(captured);
         self.last_frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
         if let Some(frame) = outputs.last() {
             self.last_output_size = (frame.width, frame.height);
             self.upload_preview(ctx, frame);
@@ -168,6 +314,15 @@ impl RscalingApp {
                 ));
             }
         }
+    }
+
+    fn active_preview_texture(&self) -> Option<(TextureId, Vec2)> {
+        if self.engine.use_gpu
+            && let (Some(id), Some(target)) = (self.zero_copy_tex_id, &self.zero_copy_target)
+        {
+            return Some((id, Vec2::new(target.width as f32, target.height as f32)));
+        }
+        self.preview_tex.as_ref().map(|t| (t.id(), t.size_vec2()))
     }
 
     fn run_quick_bench(&mut self) {
@@ -197,21 +352,12 @@ impl RscalingApp {
             let _ = crate::scalers::scale_frame(&src, algo, &params);
             let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-            let gpu_ms = {
-                #[cfg(feature = "gpu")]
-                {
-                    if let Ok(ctx) = crate::gpu::GpuContext::new() {
-                        let gt0 = Instant::now();
-                        let _ = ctx.scale_frame(&src, algo, 640, 360, 0.5, false);
-                        gt0.elapsed().as_secs_f64() * 1000.0
-                    } else {
-                        -1.0
-                    }
-                }
-                #[cfg(not(feature = "gpu"))]
-                {
-                    -1.0
-                }
+            let gpu_ms = if let Some(ctx) = &self.zero_copy_gpu {
+                let gt0 = Instant::now();
+                let _ = ctx.scale_frame(&src, algo, 640, 360, 0.5, false);
+                gt0.elapsed().as_secs_f64() * 1000.0
+            } else {
+                -1.0
             };
             results.push((algo.display_name().to_string(), cpu_ms, gpu_ms));
         }
@@ -221,20 +367,46 @@ impl RscalingApp {
 }
 
 impl eframe::App for RscalingApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Hotkey: F11 toggles fullscreen preview overlay
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.handle_ipc(ctx);
+
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             self.fullscreen_overlay = !self.fullscreen_overlay;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen_overlay));
         }
-        // Hotkey: Ctrl+Alt+S toggles live scaling
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::S)) {
             self.toggle_live(ctx);
         }
 
         if self.live_running {
-            self.step_pipeline(ctx);
+            self.step_pipeline(ctx, frame);
             ctx.request_repaint();
+        }
+
+        // Dedicated borderless click-through overlay viewport (Item 5)
+        if self.overlay_open {
+            let tex_info = self.active_preview_texture();
+            let overlay_id = egui::ViewportId::from_hash_of("rscaling-overlay-viewport");
+            let builder = egui::ViewportBuilder::default()
+                .with_title("rscaling Overlay")
+                .with_decorations(false)
+                .with_always_on_top()
+                .with_transparent(true)
+                .with_mouse_passthrough(true)
+                .with_inner_size([1280.0, 720.0]);
+            ctx.show_viewport_immediate(overlay_id, builder, |vctx, _class| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
+                    .show(vctx, |ui| {
+                        if let Some((id, sz)) = tex_info {
+                            let avail = ui.available_size();
+                            let s = (avail.x / sz.x).min(avail.y / sz.y).max(0.1);
+                            ui.centered_and_justified(|ui| {
+                                ui.image((id, sz * s));
+                            });
+                        }
+                    });
+            });
         }
 
         if !self.fullscreen_overlay {
@@ -242,7 +414,7 @@ impl eframe::App for RscalingApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("rscaling")
+                        RichText::new("rscaling v0.3")
                             .size(18.0)
                             .strong()
                             .color(Color32::from_rgb(110, 205, 255)),
@@ -266,12 +438,21 @@ impl eframe::App for RscalingApp {
                         {
                             self.toggle_live(ctx);
                         }
+                        if ui.button(if self.overlay_open { "Fechar Overlay" } else { "Overlay" }).clicked() {
+                            self.overlay_open = !self.overlay_open;
+                        }
                         if ui.button("Salvar Perfil").clicked() {
                             self.save_active_profile();
                         }
-                        let gpu_badge = if self.engine.use_gpu { "GPU" } else { "CPU" };
+                        let mode_badge = if self.engine.use_gpu && self.zero_copy_gpu.is_some() {
+                            "GPU Zero-RB"
+                        } else if self.engine.use_gpu {
+                            "GPU"
+                        } else {
+                            "CPU"
+                        };
                         ui.label(
-                            RichText::new(format!("[{gpu_badge}] {:.1} ms", self.last_frame_ms))
+                            RichText::new(format!("[{mode_badge}] {:.2} ms", self.last_frame_ms))
                                 .monospace()
                                 .color(Color32::from_rgb(160, 230, 175)),
                         );
@@ -281,7 +462,7 @@ impl eframe::App for RscalingApp {
             });
 
             egui::SidePanel::left("profiles_panel")
-                .default_width(210.0)
+                .default_width(220.0)
                 .show(ctx, |ui| {
                     ui.add_space(6.0);
                     ui.heading("Perfis");
@@ -306,7 +487,7 @@ impl eframe::App for RscalingApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_profile_name)
                                 .hint_text("Novo perfil...")
-                                .desired_width(125.0),
+                                .desired_width(130.0),
                         );
                         if ui.button("+").clicked() && !self.new_profile_name.trim().is_empty() {
                             let name = self.new_profile_name.trim().to_string();
@@ -314,10 +495,10 @@ impl eframe::App for RscalingApp {
                             self.store.add_profile(name, &self.engine.settings);
                         }
                     });
-                    if ui.button("Remover ativo").clicked() {
-                        if self.store.remove_active() {
-                            self.engine.apply_settings(self.store.active().to_settings());
-                        }
+                    if ui.button("Remover ativo").clicked()
+                        && self.store.remove_active()
+                    {
+                        self.engine.apply_settings(self.store.active().to_settings());
                     }
 
                     ui.add_space(14.0);
@@ -329,7 +510,7 @@ impl eframe::App for RscalingApp {
                             self.refresh_system();
                         }
                         egui::ScrollArea::vertical()
-                            .max_height(220.0)
+                            .max_height(200.0)
                             .show(ui, |ui| {
                                 if ui
                                     .selectable_label(self.selected_window.is_none(), "Tela inteira")
@@ -359,7 +540,7 @@ impl eframe::App for RscalingApp {
                     }
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new("Atalhos:\nCtrl+Alt+S — Escalonar\nF11 — Tela cheia")
+                        RichText::new("Atalhos globais (IPC):\nrscaling ctl toggle\nrscaling ctl overlay")
                             .small()
                             .color(Color32::GRAY),
                     );
@@ -369,11 +550,17 @@ impl eframe::App for RscalingApp {
                 ui.horizontal(|ui| {
                     ui.label(&self.status_line);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cap_info = self
+                            .capture_stream
+                            .as_ref()
+                            .map(|s| {
+                                let (_, drop_c, fps, _) = s.stats();
+                                format!("Cap: {fps:.0} FPS (drop {drop_c})")
+                            })
+                            .unwrap_or_else(|| "Cap: parada".to_string());
                         ui.label(format!(
-                            "Saída: {}x{} | {:.1} FPS base",
-                            self.last_output_size.0,
-                            self.last_output_size.1,
-                            self.engine.base_fps()
+                            "Saída: {}x{} | {cap_info}",
+                            self.last_output_size.0, self.last_output_size.1
                         ));
                     });
                 });
@@ -382,7 +569,7 @@ impl eframe::App for RscalingApp {
 
         egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
             ActiveTab::Scale => self.ui_scale_tab(ui),
-            ActiveTab::Preview => self.ui_preview_tab(ui, ctx),
+            ActiveTab::Preview => self.ui_preview_tab(ui, ctx, frame),
             ActiveTab::Config => self.ui_config_tab(ui),
             ActiveTab::System => self.ui_system_tab(ui),
         });
@@ -394,7 +581,6 @@ impl RscalingApp {
         let mut s = self.engine.settings.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.columns(2, |cols| {
-                // Scaling card
                 cols[0].group(|ui| {
                     ui.set_min_width(ui.available_width());
                     ui.heading("Scaling");
@@ -472,7 +658,6 @@ impl RscalingApp {
                     ui.checkbox(&mut s.resize_before_scaling, "Redimensionar antes de escalar");
                 });
 
-                // Frame Generation card
                 cols[1].group(|ui| {
                     ui.set_min_width(ui.available_width());
                     ui.heading("Frame Generation (LSFG)");
@@ -482,26 +667,10 @@ impl RscalingApp {
                         .selected_text(format!("{:?}", s.frame_gen_version))
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut s.frame_gen_version, FrameGenVersion::Off, "Off");
-                            ui.selectable_value(
-                                &mut s.frame_gen_version,
-                                FrameGenVersion::Lsfg1,
-                                "LSFG 1",
-                            );
-                            ui.selectable_value(
-                                &mut s.frame_gen_version,
-                                FrameGenVersion::Lsfg2,
-                                "LSFG 2",
-                            );
-                            ui.selectable_value(
-                                &mut s.frame_gen_version,
-                                FrameGenVersion::Lsfg3,
-                                "LSFG 3",
-                            );
-                            ui.selectable_value(
-                                &mut s.frame_gen_version,
-                                FrameGenVersion::Lsfg4,
-                                "LSFG 4",
-                            );
+                            ui.selectable_value(&mut s.frame_gen_version, FrameGenVersion::Lsfg1, "LSFG 1");
+                            ui.selectable_value(&mut s.frame_gen_version, FrameGenVersion::Lsfg2, "LSFG 2");
+                            ui.selectable_value(&mut s.frame_gen_version, FrameGenVersion::Lsfg3, "LSFG 3");
+                            ui.selectable_value(&mut s.frame_gen_version, FrameGenVersion::Lsfg4, "LSFG 4");
                         });
 
                     egui::ComboBox::from_label("Modo LSFG")
@@ -512,14 +681,9 @@ impl RscalingApp {
                         });
 
                     if s.lsfg_mode == LsfgMode::Fixed {
-                        ui.add(
-                            egui::Slider::new(&mut s.lsfg_multiplier, 2..=8).text("Multiplicador"),
-                        );
+                        ui.add(egui::Slider::new(&mut s.lsfg_multiplier, 2..=8).text("Multiplicador"));
                     } else {
-                        ui.add(
-                            egui::Slider::new(&mut s.lsfg_target_fps, 30.0..=240.0)
-                                .text("Target FPS"),
-                        );
+                        ui.add(egui::Slider::new(&mut s.lsfg_target_fps, 30.0..=240.0).text("Target FPS"));
                     }
                     ui.add(egui::Slider::new(&mut s.lsfg_flow_scale, 0.25..=1.0).text("Flow Scale"));
                     ui.checkbox(&mut s.lsfg_performance, "Performance Mode");
@@ -549,10 +713,7 @@ impl RscalingApp {
                             ui.selectable_value(&mut s.sync_mode, SyncMode::Vsync2, "VSync 2");
                         });
                     ui.add(egui::Slider::new(&mut s.queue_target, 0..=4).text("Queue Target"));
-                    ui.add(
-                        egui::Slider::new(&mut s.max_frame_latency, 1..=10)
-                            .text("Max Frame Latency"),
-                    );
+                    ui.add(egui::Slider::new(&mut s.max_frame_latency, 1..=10).text("Max Frame Latency"));
                     ui.checkbox(&mut s.show_fps, "Mostrar contador de FPS");
                     ui.checkbox(&mut s.hdr_support, "Suporte HDR");
                     ui.checkbox(&mut s.gsync_support, "Suporte VRR / G-Sync");
@@ -568,16 +729,11 @@ impl RscalingApp {
                     ui.checkbox(&mut s.adjust_cursor_speed, "Ajustar velocidade");
                     ui.checkbox(&mut s.multi_display_mode, "Modo multi-monitor");
                     ui.separator();
-                    let mut want_gpu = self.engine.use_gpu;
-                    if ui.checkbox(&mut want_gpu, "Usar GPU Compute (wgpu / Vulkan)").changed() {
-                        if want_gpu {
-                            match self.engine.enable_gpu() {
-                                Ok(name) => self.status_line = format!("GPU ativa: {name}"),
-                                Err(e) => self.status_line = format!("Erro GPU: {e}"),
-                            }
-                        } else {
-                            self.engine.use_gpu = false;
-                            self.status_line = "Modo CPU selecionado".to_string();
+                    ui.checkbox(&mut self.engine.use_gpu, "GPU Compute Zero-Readback (wgpu)");
+                    if ui.button("Registrar hotkey global Hyprland (Ctrl+Alt+S)").clicked() {
+                        match crate::hotkey::register_hyprland_bind("CTRL ALT", "S") {
+                            Ok(msg) => self.status_line = msg,
+                            Err(e) => self.status_line = format!("Erro hotkey: {e}"),
                         }
                     }
                 });
@@ -588,11 +744,19 @@ impl RscalingApp {
         }
     }
 
-    fn ui_preview_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn ui_preview_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+    ) {
         if !self.fullscreen_overlay {
             ui.horizontal(|ui| {
                 if ui.button("Capturar 1 frame agora").clicked() {
-                    self.step_pipeline(ctx);
+                    self.step_pipeline(ctx, frame);
+                }
+                if ui.button("Overlay Click-Through").clicked() {
+                    self.overlay_open = !self.overlay_open;
                 }
                 if ui.button("Tela cheia (F11)").clicked() {
                     self.fullscreen_overlay = true;
@@ -602,13 +766,12 @@ impl RscalingApp {
             ui.separator();
         }
 
-        if let Some(tex) = &self.preview_tex {
+        if let Some((tex_id, tex_sz)) = self.active_preview_texture() {
             let avail = ui.available_size();
-            let tex_sz = tex.size_vec2();
             let scale = (avail.x / tex_sz.x).min(avail.y / tex_sz.y).max(0.1);
             let draw_size = Vec2::new(tex_sz.x * scale, tex_sz.y * scale);
             ui.centered_and_justified(|ui| {
-                ui.image((tex.id(), draw_size));
+                ui.image((tex_id, draw_size));
             });
         } else {
             ui.centered_and_justified(|ui| {
@@ -657,6 +820,24 @@ impl RscalingApp {
         });
         ui.separator();
 
+        ui.heading("Capacidades Zero-Copy / Captura");
+        ui.label(format!("• Estratégia ativa: {}", self.caps.active_strategy));
+        ui.label(format!(
+            "• PipeWire: {} | xdg-desktop-portal: {} | DRM renderD128: {} | grim: {}",
+            yes_no(self.caps.pipewire_lib),
+            yes_no(self.caps.xdg_desktop_portal),
+            yes_no(self.caps.drm_render_node),
+            yes_no(self.caps.grim_available),
+        ));
+        ui.label(format!(
+            "• IPC Socket: {}",
+            self.hotkey_server
+                .as_ref()
+                .map(|s| s.socket_path.display().to_string())
+                .unwrap_or_else(|| "desativado".to_string())
+        ));
+
+        ui.add_space(8.0);
         ui.heading("Adaptadores de GPU (wgpu)");
         for a in &self.adapters {
             ui.label(format!("• {a}"));
@@ -691,6 +872,10 @@ impl RscalingApp {
     }
 }
 
+fn yes_no(v: bool) -> &'static str {
+    if v { "sim" } else { "não" }
+}
+
 fn configure_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = Color32::from_rgb(20, 22, 28);
@@ -703,8 +888,8 @@ fn configure_theme(ctx: &egui::Context) {
 pub fn run_gui() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("rscaling — Lossless Scaling (Rust)")
-            .with_inner_size([1060.0, 680.0])
+            .with_title("rscaling v0.3 — Lossless Scaling (Rust)")
+            .with_inner_size([1080.0, 700.0])
             .with_min_inner_size([760.0, 500.0]),
         ..Default::default()
     };

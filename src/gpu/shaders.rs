@@ -1,4 +1,4 @@
-//! Clean-room WGSL compute shaders for GPU-accelerated scaling and LSFG frame generation.
+//! Clean-room WGSL compute shaders for GPU-accelerated scaling and full GPU LSFG frame generation.
 
 /// Unified spatial scaling compute shader supporting all algorithms discovered in `FUN_1800109b0`.
 ///
@@ -139,7 +139,6 @@ fn sample_fsr(fx: f32, fy: f32, sharp: f32) -> vec3<f32> {
         }
     }
     var base = clamp(acc / max(wsum, 1e-5), mn, mx);
-    // RCAS-style adaptive sharpening
     let n = sample_bilinear(fx, fy - 0.5);
     let s = sample_bilinear(fx, fy + 0.5);
     let w = sample_bilinear(fx - 0.5, fy);
@@ -166,14 +165,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var color = vec3<f32>(0.0);
     if (params.algo == 7u || params.algo == 0u) {
-        // Nearest Neighbor / Copy
         let sx = i32(floor((f32(gid.x) + 0.5) * rx));
         let sy = i32(floor((f32(gid.y) + 0.5) * ry));
         color = load_clamped(sx, sy);
     } else if (params.algo == 10u) {
         color = sample_bilinear(fx, fy);
     } else if (params.algo == 9u) {
-        // Sharp bilinear
         let sx = (f32(gid.x) + 0.5) * rx;
         let sy = (f32(gid.y) + 0.5) * ry;
         let ix = floor(sx);
@@ -186,7 +183,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let v = iy + clamp(((sy - iy) - 0.5) * shy + 0.5, 0.0, 1.0) - 0.5;
         color = sample_bilinear(u, v);
     } else if (params.algo == 4u) {
-        // SGSR single-pass contrast-remapped bilinear
         let x0 = i32(floor(fx));
         let y0 = i32(floor(fy));
         let tx = fx - f32(x0);
@@ -202,13 +198,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let wy = clamp(0.5 + (ty - 0.5) * (1.0 + contrast * es), 0.0, 1.0);
         color = mix(mix(c00, c10, wx), mix(c01, c11, wx), wy);
     } else if (params.algo == 5u) {
-        // Bicubic + CAS
         color = sample_cas(fx, fy, params.sharpness);
     } else if (params.algo == 2u) {
-        // AMD FSR (EASU + RCAS)
         color = sample_fsr(fx, fy, params.sharpness);
     } else if (params.algo == 3u) {
-        // NIS directional sharpen over bicubic
         let base = sample_bicubic(fx, fy);
         let x0 = i32(floor(fx));
         let y0 = i32(floor(fy));
@@ -221,14 +214,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let neg = sample_bilinear(fx - n.x * 0.75, fy - n.y * 0.75);
         color = base + (base - 0.5 * (pos + neg)) * (params.sharpness * (0.25 + 0.75 * min(mag, 1.0)));
     } else if (params.algo == 1u) {
-        // LS1 / LS1_P
         let sh = select(params.sharpness, params.sharpness * 0.65, params.performance != 0u);
         color = sample_fsr(fx, fy, sh);
         if (params.performance == 0u) {
             color = sample_cas(fx, fy, clamp(params.sharpness * 0.7, 0.0, 1.0)) * 0.35 + color * 0.65;
         }
     } else if (params.algo == 6u) {
-        // Anime4K-inspired steepest gradient push
         let c = sample_bilinear(fx, fy);
         let x0 = i32(floor(fx));
         let y0 = i32(floor(fy));
@@ -241,7 +232,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let avg = 0.25 * (n + s + w + e);
         color = clamp(c + (c - avg) * boost, min(c, min(min(n, s), min(w, e))), max(c, max(max(n, s), max(w, e))));
     } else {
-        // xBR-inspired edge blend
         let sx = i32(floor((f32(gid.x) + 0.5) * rx));
         let sy = i32(floor((f32(gid.y) + 0.5) * ry));
         let e = load_clamped(sx, sy);
@@ -265,6 +255,137 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     dst_buf[gid.y * params.out_w + gid.x] = pack_rgba(vec4<f32>(color, 1.0));
+}
+"#;
+
+/// GPU luma extraction + 2x pyramid downsample shader (mirrors LSFG4 `OutputMip0..3`).
+pub const LSFG_LUMA_PYRAMID_WGSL: &str = r#"
+struct PyrParams {
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+    from_rgba: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: PyrParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<u32>;
+@group(0) @binding(2) var<storage, read> src_luma: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dst_luma: array<f32>;
+
+fn luma_from_rgba(p: u32) -> f32 {
+    let r = f32(p & 0xFFu);
+    let g = f32((p >> 8u) & 0xFFu);
+    let b = f32((p >> 16u) & 0xFFu);
+    return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.out_w || gid.y >= params.out_h) {
+        return;
+    }
+    if (params.from_rgba != 0u) {
+        let sx = min(gid.x, params.in_w - 1u);
+        let sy = min(gid.y, params.in_h - 1u);
+        dst_luma[gid.y * params.out_w + gid.x] = luma_from_rgba(src_rgba[sy * params.in_w + sx]);
+    } else {
+        let x0 = min(gid.x * 2u, params.in_w - 1u);
+        let y0 = min(gid.y * 2u, params.in_h - 1u);
+        let x1 = min(x0 + 1u, params.in_w - 1u);
+        let y1 = min(y0 + 1u, params.in_h - 1u);
+        let avg = 0.25 * (
+            src_luma[y0 * params.in_w + x0] +
+            src_luma[y0 * params.in_w + x1] +
+            src_luma[y1 * params.in_w + x0] +
+            src_luma[y1 * params.in_w + x1]
+        );
+        dst_luma[gid.y * params.out_w + gid.x] = avg;
+    }
+}
+"#;
+
+/// Full GPU coarse-to-fine block-matching optical flow compute shader (mirrors LSFG `OutputFlow`).
+pub const LSFG_OPTICAL_FLOW_WGSL: &str = r#"
+struct FlowParams {
+    w: u32,
+    h: u32,
+    grid_w: u32,
+    grid_h: u32,
+    coarse_w: u32,
+    coarse_h: u32,
+    block_size: u32,
+    radius: i32,
+    use_coarse: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: FlowParams;
+@group(0) @binding(1) var<storage, read> prev_luma: array<f32>;
+@group(0) @binding(2) var<storage, read> curr_luma: array<f32>;
+@group(0) @binding(3) var<storage, read> coarse_flow: array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read_write> out_flow: array<vec2<f32>>;
+
+fn block_sad(x0: u32, y0: u32, x1: u32, y1: u32, dx: i32, dy: i32, step: u32) -> f32 {
+    var sad = 0.0;
+    var count = 0.0;
+    let max_x = i32(params.w) - 1;
+    let max_y = i32(params.h) - 1;
+    for (var y = y0; y < y1; y = y + step) {
+        let cy = u32(clamp(i32(y) + dy, 0, max_y));
+        for (var x = x0; x < x1; x = x + step) {
+            let cx = u32(clamp(i32(x) + dx, 0, max_x));
+            sad = sad + abs(prev_luma[y * params.w + x] - curr_luma[cy * params.w + cx]);
+            count = count + 1.0;
+        }
+    }
+    return select(1e9, sad / count, count > 0.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.grid_w || gid.y >= params.grid_h) {
+        return;
+    }
+
+    var seed_x: i32 = 0;
+    var seed_y: i32 = 0;
+    if (params.use_coarse != 0u) {
+        let cgx = min((gid.x * params.coarse_w) / params.grid_w, params.coarse_w - 1u);
+        let cgy = min((gid.y * params.coarse_h) / params.grid_h, params.coarse_h - 1u);
+        let mv = coarse_flow[cgy * params.coarse_w + cgx];
+        seed_x = i32(round(mv.x * 2.0));
+        seed_y = i32(round(mv.y * 2.0));
+    }
+
+    let x0 = gid.x * params.block_size;
+    let y0 = gid.y * params.block_size;
+    let x1 = min(x0 + params.block_size, params.w);
+    let y1 = min(y0 + params.block_size, params.h);
+    let step = select(1u, 2u, params.block_size >= 16u);
+
+    var best_dx = seed_x;
+    var best_dy = seed_y;
+    var best_sad = 1e9;
+    let r = params.radius;
+
+    for (var dy = -r; dy <= r; dy = dy + 1) {
+        for (var dx = -r; dx <= r; dx = dx + 1) {
+            let s = block_sad(x0, y0, x1, y1, seed_x + dx, seed_y + dy, step);
+            if (s < best_sad) {
+                best_sad = s;
+                best_dx = seed_x + dx;
+                best_dy = seed_y + dy;
+            }
+        }
+    }
+
+    out_flow[gid.y * params.grid_w + gid.x] = vec2<f32>(f32(best_dx), f32(best_dy));
 }
 "#;
 
@@ -335,7 +456,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let prev_c = unpack_rgb(prev_buf[idx]);
     let curr_c = unpack_rgb(curr_buf[idx]);
 
-    // Fast static UI detection check
     let diff = abs(prev_c.r - curr_c.r) + abs(prev_c.g - curr_c.g) + abs(prev_c.b - curr_c.b);
     if (diff < params.ui_threshold * 0.04) {
         out_buf[idx] = pack_rgba(curr_c);
