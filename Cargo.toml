@@ -1,6 +1,9 @@
+[workspace]
+members = [".", "vk-layer"]
+
 [package]
 name = "rscaling"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 description = "Clean-room Rust rewrite of Lossless Scaling with GPU compute shaders (wgpu/WGSL), native PipeWire & X11 capture, StatusNotifierItem tray, and egui desktop UI."
 license = "MIT"

@@ -574,8 +574,44 @@ impl RscalingApp {
                     Err(e) => self.status_line = format!("Erro: {e}"),
                 }
             }
+            if ui.button("Instalar Vulkan Layer (lsfg-vk)").clicked() {
+                match crate::vk_layer::install() {
+                    Ok(_) => {
+                        self.status_line =
+                            "Vulkan Layer VK_LAYER_RSCALING_framegen instalado!".to_string()
+                    }
+                    Err(e) => self.status_line = format!("Erro Vulkan Layer: {e}"),
+                }
+            }
+            if ui.button("Remover Vulkan Layer").clicked() {
+                match crate::vk_layer::uninstall() {
+                    Ok(msg) => self.status_line = msg.replace('\n', " "),
+                    Err(e) => self.status_line = format!("Erro: {e}"),
+                }
+            }
         });
         ui.separator();
+
+        ui.heading("Vulkan Implicit Layer (estilo lsfg-vk)");
+        match crate::vk_layer::status() {
+            Ok(st) => {
+                ui.label(format!(
+                    "• Status: {} | Manifesto: {}",
+                    if st.is_installed() {
+                        "INSTALADO"
+                    } else {
+                        "não instalado"
+                    },
+                    st.manifest_path.display()
+                ));
+                ui.label("• Steam: ENABLE_RSCALING=1 RSCALING_MULTIPLIER=2 %command%");
+                ui.label("• Sober (Flatpak): flatpak run --filesystem=xdg-data/vulkan:ro --env=ENABLE_RSCALING=1 --env=RSCALING_MULTIPLIER=2 org.vinegarhq.Sober");
+            }
+            Err(e) => {
+                ui.label(format!("• Erro ao consultar layer: {e}"));
+            }
+        }
+        ui.add_space(8.0);
 
         ui.heading("Capacidades de Captura");
         ui.label(format!("• Estratégia ativa: {}", self.caps.active_strategy));

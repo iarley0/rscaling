@@ -538,7 +538,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    out_flow[gid.y * params.grid_w + gid.x] = vec2<f32>(f32(best_dx), f32(best_dy));
+    // Sub-pixel parabolic refinement around the integer SAD minimum (smooth sub-pixel flow)
+    let sx_l = block_sad(x0, y0, x1, y1, best_dx - 1, best_dy, step);
+    let sx_r = block_sad(x0, y0, x1, y1, best_dx + 1, best_dy, step);
+    let sy_u = block_sad(x0, y0, x1, y1, best_dx, best_dy - 1, step);
+    let sy_d = block_sad(x0, y0, x1, y1, best_dx, best_dy + 1, step);
+    let denom_x = (sx_l - 2.0 * best_sad + sx_r);
+    let denom_y = (sy_u - 2.0 * best_sad + sy_d);
+    let sub_x = select(0.0, clamp(0.5 * (sx_l - sx_r) / denom_x, -0.5, 0.5), denom_x > 1e-3);
+    let sub_y = select(0.0, clamp(0.5 * (sy_u - sy_d) / denom_y, -0.5, 0.5), denom_y > 1e-3);
+
+    out_flow[gid.y * params.grid_w + gid.x] = vec2<f32>(f32(best_dx) + sub_x, f32(best_dy) + sub_y);
 }
 "#;
 

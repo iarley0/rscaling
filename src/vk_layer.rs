@@ -1,0 +1,172 @@
+//! Installer, status checker, and game launcher for the `VK_LAYER_RSCALING_framegen` Vulkan implicit layer.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+
+const LAYER_LIB_NAME: &str = "librscaling_vk_layer.so";
+const LAYER_JSON_NAME: &str = "VkLayer_rscaling.json";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VkLayerStatus {
+    pub manifest_path: PathBuf,
+    pub installed_lib_path: PathBuf,
+    pub manifest_exists: bool,
+    pub lib_exists: bool,
+    pub built_lib_path: Option<PathBuf>,
+}
+
+impl VkLayerStatus {
+    pub fn is_installed(&self) -> bool {
+        self.manifest_exists && self.lib_exists
+    }
+}
+
+pub fn implicit_layer_dir() -> Result<PathBuf, String> {
+    if let Ok(xdg) = env::var("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join("vulkan/implicit_layer.d"));
+    }
+    let home = env::var("HOME").map_err(|_| "HOME environment variable not set".to_string())?;
+    Ok(PathBuf::from(home).join(".local/share/vulkan/implicit_layer.d"))
+}
+
+/// Locate a compiled `librscaling_vk_layer.so` next to the current executable or in `target/`.
+pub fn find_built_layer_lib() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(LAYER_LIB_NAME));
+    }
+    candidates.push(PathBuf::from("target/release").join(LAYER_LIB_NAME));
+    candidates.push(PathBuf::from("target/debug").join(LAYER_LIB_NAME));
+    candidates.into_iter().find(|p| p.exists())
+}
+
+pub fn status() -> Result<VkLayerStatus, String> {
+    let dir = implicit_layer_dir()?;
+    let manifest_path = dir.join(LAYER_JSON_NAME);
+    let installed_lib_path = dir.join(LAYER_LIB_NAME);
+    Ok(VkLayerStatus {
+        manifest_exists: manifest_path.exists(),
+        lib_exists: installed_lib_path.exists(),
+        manifest_path,
+        installed_lib_path,
+        built_lib_path: find_built_layer_lib(),
+    })
+}
+
+pub fn manifest_json(library_path: &Path) -> String {
+    let escaped = library_path
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        r#"{{
+  "file_format_version": "1.0.0",
+  "layer": {{
+    "name": "VK_LAYER_RSCALING_framegen",
+    "type": "GLOBAL",
+    "library_path": "{escaped}",
+    "api_version": "1.3.281",
+    "implementation_version": "1",
+    "description": "rscaling Vulkan frame generation layer (dense pyramid optical flow)",
+    "functions": {{
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion",
+      "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "vkGetDeviceProcAddr"
+    }},
+    "enable_environment": {{
+      "ENABLE_RSCALING": "1"
+    }},
+    "disable_environment": {{
+      "DISABLE_RSCALING": "1"
+    }}
+  }}
+}}
+"#
+    )
+}
+
+/// Install `librscaling_vk_layer.so` and `VkLayer_rscaling.json` into `~/.local/share/vulkan/implicit_layer.d/`.
+pub fn install() -> Result<String, String> {
+    let src_lib = find_built_layer_lib().ok_or_else(|| {
+        "librscaling_vk_layer.so not found; build it first with `cargo build --release --workspace`"
+            .to_string()
+    })?;
+    let dir = implicit_layer_dir()?;
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+
+    let dst_lib = dir.join(LAYER_LIB_NAME);
+    let dst_json = dir.join(LAYER_JSON_NAME);
+
+    fs::copy(&src_lib, &dst_lib).map_err(|e| {
+        format!(
+            "failed to copy {} -> {}: {e}",
+            src_lib.display(),
+            dst_lib.display()
+        )
+    })?;
+    fs::write(&dst_json, manifest_json(&dst_lib))
+        .map_err(|e| format!("failed to write {}: {e}", dst_json.display()))?;
+
+    Ok(format!(
+        "Installed Vulkan implicit layer:\n  {}\n  {}\n\n\
+         Usage:\n  \
+         Native/Steam: ENABLE_RSCALING=1 RSCALING_MULTIPLIER=2 %command%\n  \
+         Flatpak Sober: flatpak run --filesystem=xdg-data/vulkan:ro --env=ENABLE_RSCALING=1 --env=RSCALING_MULTIPLIER=2 org.vinegarhq.Sober",
+        dst_lib.display(),
+        dst_json.display()
+    ))
+}
+
+/// Remove installed Vulkan implicit layer files.
+pub fn uninstall() -> Result<String, String> {
+    let dir = implicit_layer_dir()?;
+    let dst_lib = dir.join(LAYER_LIB_NAME);
+    let dst_json = dir.join(LAYER_JSON_NAME);
+    let mut removed = Vec::new();
+    for p in [&dst_json, &dst_lib] {
+        if p.exists() {
+            fs::remove_file(p).map_err(|e| format!("failed to remove {}: {e}", p.display()))?;
+            removed.push(p.display().to_string());
+        }
+    }
+    if removed.is_empty() {
+        Ok("Vulkan implicit layer was not installed.".to_string())
+    } else {
+        Ok(format!("Removed:\n  {}", removed.join("\n  ")))
+    }
+}
+
+/// Launch a command with `ENABLE_RSCALING=1` and layer parameters configured.
+pub fn launch_with_layer(
+    program: &str,
+    args: &[String],
+    multiplier: u32,
+    flow_scale: f32,
+    sharpness: f32,
+    log: bool,
+) -> Result<ExitStatus, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env("ENABLE_RSCALING", "1")
+        .env("RSCALING_MULTIPLIER", multiplier.clamp(1, 8).to_string())
+        .env(
+            "RSCALING_FLOW_SCALE",
+            format!("{:.2}", flow_scale.clamp(0.25, 1.0)),
+        )
+        .env(
+            "RSCALING_SHARPNESS",
+            format!("{:.2}", sharpness.clamp(0.0, 1.0)),
+        );
+    if log {
+        cmd.env("RSCALING_LOG", "1");
+    }
+    cmd.status()
+        .map_err(|e| format!("failed to launch '{program}': {e}"))
+}

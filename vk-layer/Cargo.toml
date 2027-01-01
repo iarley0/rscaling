@@ -1,0 +1,26 @@
+[package]
+name = "rscaling-vk-layer"
+version = "0.8.0"
+edition = "2024"
+description = "Vulkan implicit frame-generation layer (lsfg-vk style) with dense sub-pixel pyramid optical flow in SPIR-V."
+license = "MIT"
+
+[lib]
+name = "rscaling_vk_layer"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ash = "0.38"
+bytemuck = { version = "1", features = ["derive"] }
+
+[lints.rust]
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

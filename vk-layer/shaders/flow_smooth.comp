@@ -1,0 +1,37 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint w;
+    uint h;
+} pc;
+
+layout(set = 0, binding = 0, r16f) uniform readonly image2D guide_luma;
+layout(set = 0, binding = 1, rg16f) uniform readonly image2D in_flow;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D out_flow;
+
+// Edge-aware 3x3 bilateral flow smoother preserving silhouette discontinuities.
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.w || gid.y >= pc.h) {
+        return;
+    }
+
+    ivec2 c = ivec2(gid);
+    ivec2 hi = ivec2(int(pc.w) - 1, int(pc.h) - 1);
+    float l0 = imageLoad(guide_luma, c).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 p = clamp(c + ivec2(dx, dy), ivec2(0), hi);
+            float dl = imageLoad(guide_luma, p).r - l0;
+            float w = exp(-(dl * dl) * 40.0) * (dx == 0 && dy == 0 ? 2.0 : 1.0);
+            acc += imageLoad(in_flow, p).xy * w;
+            wsum += w;
+        }
+    }
+
+    imageStore(out_flow, c, vec4(acc / max(wsum, 1e-5), 0.0, 1.0));
+}

@@ -20,6 +20,7 @@ pub mod profiles;
 pub mod scalers;
 pub mod settings;
 pub mod tray;
+pub mod vk_layer;
 
 #[cfg(test)]
 mod tests {
@@ -504,5 +505,13 @@ show_captured = 1\n";
         assert_eq!(engine.lsfg_config().ui_detection_rate, 4);
         assert!((engine.lsfg_config().ui_detection_threshold - 0.8).abs() < 1e-6);
         assert!((engine.lsfg_config().base_framerate_threshold - 24.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vk_layer_manifest_and_status_are_valid() {
+        let json = vk_layer::manifest_json(std::path::Path::new("/tmp/librscaling_vk_layer.so"));
+        assert!(json.contains("VK_LAYER_RSCALING_framegen"));
+        assert!(json.contains("ENABLE_RSCALING"));
+        assert!(vk_layer::status().is_ok());
     }
 }

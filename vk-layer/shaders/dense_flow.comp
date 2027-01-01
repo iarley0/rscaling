@@ -1,0 +1,77 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint w;
+    uint h;
+    uint coarse_w;
+    uint coarse_h;
+    uint use_coarse;
+    uint iters;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D prev_luma;
+layout(set = 0, binding = 1) uniform sampler2D curr_luma;
+layout(set = 0, binding = 2) uniform sampler2D coarse_flow;
+layout(set = 0, binding = 3, rg16f) uniform writeonly image2D out_flow;
+
+// Dense sub-pixel pyramid Lucas-Kanade optical flow (5x5 window with Tikhonov regularization).
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.w || gid.y >= pc.h) {
+        return;
+    }
+
+    vec2 inv_size = vec2(1.0 / float(pc.w), 1.0 / float(pc.h));
+    vec2 uv = (vec2(gid) + vec2(0.5)) * inv_size;
+
+    vec2 flow = vec2(0.0);
+    if (pc.use_coarse != 0u) {
+        flow = texture(coarse_flow, uv).xy * 2.0;
+    }
+
+    uint n_iters = clamp(pc.iters, 1u, 4u);
+    for (uint it = 0u; it < n_iters; it++) {
+        float s_xx = 1e-4;
+        float s_yy = 1e-4;
+        float s_xy = 0.0;
+        float s_xt = 0.0;
+        float s_yt = 0.0;
+
+        for (int dy = -2; dy <= 2; dy++) {
+            for (int dx = -2; dx <= 2; dx++) {
+                vec2 p_uv = uv + vec2(float(dx), float(dy)) * inv_size;
+                float p0 = texture(prev_luma, p_uv).r;
+                float px1 = texture(prev_luma, p_uv + vec2(inv_size.x, 0.0)).r;
+                float px0 = texture(prev_luma, p_uv - vec2(inv_size.x, 0.0)).r;
+                float py1 = texture(prev_luma, p_uv + vec2(0.0, inv_size.y)).r;
+                float py0 = texture(prev_luma, p_uv - vec2(0.0, inv_size.y)).r;
+                float ix = 0.5 * (px1 - px0);
+                float iy = 0.5 * (py1 - py0);
+
+                vec2 c_uv = p_uv + flow * inv_size;
+                float c0 = texture(curr_luma, c_uv).r;
+                float it_val = c0 - p0;
+
+                s_xx += ix * ix;
+                s_yy += iy * iy;
+                s_xy += ix * iy;
+                s_xt += ix * it_val;
+                s_yt += iy * it_val;
+            }
+        }
+
+        float det = s_xx * s_yy - s_xy * s_xy;
+        if (det > 1e-6) {
+            vec2 delta = vec2(
+                (-s_yy * s_xt + s_xy * s_yt) / det,
+                ( s_xy * s_xt - s_xx * s_yt) / det
+            );
+            flow += clamp(delta, vec2(-2.0), vec2(2.0));
+        }
+    }
+
+    float max_flow = float(max(pc.w, pc.h)) * 0.15;
+    flow = clamp(flow, vec2(-max_flow), vec2(max_flow));
+    imageStore(out_flow, ivec2(gid), vec4(flow, 0.0, 1.0));
+}

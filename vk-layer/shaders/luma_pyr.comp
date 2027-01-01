@@ -1,0 +1,48 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint in_w;
+    uint in_h;
+    uint out_w;
+    uint out_h;
+    uint from_rgba;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D src_rgba;
+layout(set = 0, binding = 1) uniform sampler2D src_luma;
+layout(set = 0, binding = 2, r16f) uniform writeonly image2D dst_luma;
+
+float to_luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.out_w || gid.y >= pc.out_h) {
+        return;
+    }
+
+    vec2 inv_out = vec2(1.0 / float(max(pc.out_w, 1u)), 1.0 / float(max(pc.out_h, 1u)));
+    vec2 uv = (vec2(gid) + vec2(0.5)) * inv_out;
+
+    if (pc.from_rgba != 0u) {
+        // 4-tap rotated box filter mapped cleanly across the full swapchain extent for any flow_scale
+        vec2 half_px = 0.25 * inv_out;
+        vec3 c0 = texture(src_rgba, uv + vec2(-half_px.x, -half_px.y)).rgb;
+        vec3 c1 = texture(src_rgba, uv + vec2( half_px.x, -half_px.y)).rgb;
+        vec3 c2 = texture(src_rgba, uv + vec2(-half_px.x,  half_px.y)).rgb;
+        vec3 c3 = texture(src_rgba, uv + vec2( half_px.x,  half_px.y)).rgb;
+        float l = to_luma(0.25 * (c0 + c1 + c2 + c3));
+        imageStore(dst_luma, ivec2(gid), vec4(l, 0.0, 0.0, 1.0));
+    } else {
+        vec2 step_uv = vec2(0.5 / float(max(pc.in_w, 1u)), 0.5 / float(max(pc.in_h, 1u)));
+        float avg = 0.25 * (
+            texture(src_luma, uv + vec2(-step_uv.x, -step_uv.y)).r +
+            texture(src_luma, uv + vec2( step_uv.x, -step_uv.y)).r +
+            texture(src_luma, uv + vec2(-step_uv.x,  step_uv.y)).r +
+            texture(src_luma, uv + vec2( step_uv.x,  step_uv.y)).r
+        );
+        imageStore(dst_luma, ivec2(gid), vec4(avg, 0.0, 0.0, 1.0));
+    }
+}

@@ -68,6 +68,27 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        "install-vk-layer" => match rscaling::vk_layer::install() {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
+        "uninstall-vk-layer" => match rscaling::vk_layer::uninstall() {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
+        "vk-layer-status" => cmd_vk_layer_status(),
+        "run" => {
+            if let Err(e) = cmd_run(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
         "info" => cmd_info(),
         "windows" => cmd_windows(),
         "displays" => cmd_displays(),
@@ -115,6 +136,10 @@ fn print_help() {
          \trscaling ctl <cmd>           Send global IPC command (toggle|start|stop|overlay|quit)\n\
          \trscaling bind-hotkey [--mods <m>] [--key <k>]  Register Hyprland global keybind\n\
          \trscaling install-desktop     Install .desktop launcher & SVG icon\n\
+         \trscaling install-vk-layer    Install Vulkan implicit layer (lsfg-vk style)\n\
+         \trscaling uninstall-vk-layer  Remove Vulkan implicit layer\n\
+         \trscaling vk-layer-status     Show Vulkan implicit layer install status\n\
+         \trscaling run [--multiplier N] [--flow-scale F] [--sharpness F] [--log] -- <cmd> [args...]\n\
          \trscaling config [--file <p>] Show/validate config.ini\n\
          \trscaling capture --output <path.png|jpg|webp|ppm> [--window <index>]\n\
          \trscaling scale --algo <name> [--factor <f>] [--sharpness <f>] [--gpu] [--input <img|ppm>] [--output <img|ppm>]\n\
@@ -146,6 +171,13 @@ fn cmd_info() {
             .unwrap_or_else(|| "disabled".to_string()),
         cfg!(feature = "tray-sni")
     );
+    if let Ok(vk) = rscaling::vk_layer::status() {
+        println!(
+            "Vulkan implicit layer (lsfg-vk): installed={} (manifest={})",
+            vk.is_installed(),
+            vk.manifest_path.display()
+        );
+    }
     println!(
         "IPC socket: {}",
         rscaling::hotkey::default_socket_path().display()
@@ -164,6 +196,72 @@ fn cmd_info() {
     println!(
         "C ABI exports (11): Init, UnInit, Activate, ApplySettings, GetAdapterNames, GetDisplayNames, GetDwmRefreshRate, GetForegroundWindowEx, IsWindowsBuildAtLeast, SetDriverSettings, SetWindowsSettings"
     );
+}
+
+fn cmd_vk_layer_status() {
+    match rscaling::vk_layer::status() {
+        Ok(st) => {
+            println!("Vulkan Layer: VK_LAYER_RSCALING_framegen");
+            println!("Installed:    {}", st.is_installed());
+            println!(
+                "Manifest:     {} (exists={})",
+                st.manifest_path.display(),
+                st.manifest_exists
+            );
+            println!(
+                "Library:      {} (exists={})",
+                st.installed_lib_path.display(),
+                st.lib_exists
+            );
+            if let Some(built) = st.built_lib_path {
+                println!("Built .so:    {}", built.display());
+            }
+            println!("\nSteam launch option:");
+            println!("  ENABLE_RSCALING=1 RSCALING_MULTIPLIER=2 %command%");
+            println!("Flatpak Sober launch:");
+            println!(
+                "  flatpak run --filesystem=xdg-data/vulkan:ro --env=ENABLE_RSCALING=1 --env=RSCALING_MULTIPLIER=2 org.vinegarhq.Sober"
+            );
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_run(args: &[String]) -> Result<(), String> {
+    let sep = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or_else(|| "usage: rscaling run [--multiplier N] [--flow-scale F] [--sharpness F] [--log] -- <cmd> [args...]".to_string())?;
+    let opts = &args[..sep];
+    let cmd_args = &args[sep + 1..];
+    let program = cmd_args
+        .first()
+        .ok_or_else(|| "missing command after `--`".to_string())?;
+    let mult: u32 = flag_value(opts, "--multiplier")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let flow_scale: f32 = flag_value(opts, "--flow-scale")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.5);
+    let sharpness: f32 = flag_value(opts, "--sharpness")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+    let log = opts.iter().any(|a| a == "--log");
+    let status = rscaling::vk_layer::launch_with_layer(
+        program,
+        &cmd_args[1..],
+        mult,
+        flow_scale,
+        sharpness,
+        log,
+    )?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
 }
 
 fn cmd_ctl(args: &[String]) -> Result<(), String> {

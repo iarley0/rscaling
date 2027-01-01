@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint w;
+    uint h;
+    float alpha;
+    float diff_thresh;
+} pc;
+
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D prev_img;
+layout(set = 0, binding = 1, rgba8) uniform readonly image2D curr_img;
+layout(set = 0, binding = 2, r16f) uniform image2D ui_mask;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.w || gid.y >= pc.h) {
+        return;
+    }
+    ivec2 p = ivec2(gid);
+    vec3 a = imageLoad(prev_img, p).rgb;
+    vec3 b = imageLoad(curr_img, p).rgb;
+    float d = (abs(a.r - b.r) + abs(a.g - b.g) + abs(a.b - b.b)) / 3.0;
+    float is_static = d < pc.diff_thresh ? 1.0 : 0.0;
+    float prev_m = imageLoad(ui_mask, p).r;
+    float next_m = mix(prev_m, is_static, pc.alpha);
+    imageStore(ui_mask, p, vec4(next_m, 0.0, 0.0, 1.0));
+}

@@ -1,0 +1,79 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint w;
+    uint h;
+    float t;
+    float ui_threshold;
+    float sharpness;
+    uint flow_w;
+    uint flow_h;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D prev_img;
+layout(set = 0, binding = 1) uniform sampler2D curr_img;
+layout(set = 0, binding = 2) uniform sampler2D flow_img;
+layout(set = 0, binding = 3) uniform sampler2D ui_mask;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D out_img;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 synth_sample(vec2 uv, vec2 mv_uv, float t, float inv_t, bool is_ui) {
+    vec3 curr_c = texture(curr_img, clamp(uv, vec2(0.0), vec2(1.0))).rgb;
+    if (is_ui) {
+        return curr_c;
+    }
+    vec3 prev_c = texture(prev_img, clamp(uv, vec2(0.0), vec2(1.0))).rgb;
+    vec3 p_prev = texture(prev_img, clamp(uv - mv_uv * t, vec2(0.0), vec2(1.0))).rgb;
+    vec3 p_curr = texture(curr_img, clamp(uv + mv_uv * inv_t, vec2(0.0), vec2(1.0))).rgb;
+
+    float consistency = length(p_prev - p_curr);
+    vec3 warped = mix(p_prev, p_curr, t);
+    vec3 fallback = mix(prev_c, curr_c, t);
+    float occ_w = clamp((consistency - 0.30) * 2.2, 0.0, 0.65);
+    return mix(warped, fallback, occ_w);
+}
+
+// Bidirectional dense-flow frame synthesis + disocclusion blend + temporally-aligned safe RCAS.
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.w || gid.y >= pc.h) {
+        return;
+    }
+
+    vec2 inv_size = vec2(1.0 / float(pc.w), 1.0 / float(pc.h));
+    vec2 uv = (vec2(gid) + vec2(0.5)) * inv_size;
+    float t = clamp(pc.t, 0.0, 1.0);
+    float inv_t = 1.0 - t;
+
+    float mask_val = texture(ui_mask, uv).r;
+    bool is_ui = mask_val >= pc.ui_threshold;
+    vec2 mv_uv = vec2(0.0);
+    if (!is_ui) {
+        // Scale flow vector from flow resolution back to full swapchain UV space
+        vec2 mv_px = texture(flow_img, uv).xy;
+        mv_uv = mv_px * vec2(1.0 / float(max(pc.flow_w, 1u)), 1.0 / float(max(pc.flow_h, 1u)));
+    }
+
+    vec3 color = synth_sample(uv, mv_uv, t, inv_t, is_ui);
+
+    // Optional safe FidelityFX-capped RCAS sharpening (1 + 4*lobe >= 0.25 always),
+    // sampling motion-aligned neighbors so moving edges sharpen without ghosting.
+    if (pc.sharpness > 0.01) {
+        vec3 n = synth_sample(uv + vec2(0.0, -inv_size.y), mv_uv, t, inv_t, is_ui);
+        vec3 s = synth_sample(uv + vec2(0.0,  inv_size.y), mv_uv, t, inv_t, is_ui);
+        vec3 w = synth_sample(uv + vec2(-inv_size.x, 0.0), mv_uv, t, inv_t, is_ui);
+        vec3 e = synth_sample(uv + vec2( inv_size.x, 0.0), mv_uv, t, inv_t, is_ui);
+        float mn_l = min(luma(color), min(min(luma(n), luma(s)), min(luma(w), luma(e))));
+        float mx_l = max(luma(color), max(max(luma(n), luma(s)), max(luma(w), luma(e))));
+        float headroom = max(min(mn_l, 1.0 - mx_l), 0.0);
+        float lobe_max = clamp(0.1875 * clamp(pc.sharpness, 0.0, 1.0), 0.0, 0.1875);
+        float lobe = -clamp(headroom / (mx_l + 1e-4), 0.0, lobe_max);
+        color = clamp(((n + s + w + e) * lobe + color) / (1.0 + 4.0 * lobe), vec3(0.0), vec3(1.0));
+    }
+
+    imageStore(out_img, ivec2(gid), vec4(color, 1.0));
+}
