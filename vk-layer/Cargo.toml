@@ -5,7 +5,6 @@ edition = "2024"
 description = "Vulkan implicit frame-generation layer (lsfg-vk style) with dense sub-pixel pyramid optical flow in SPIR-V 1.0."
 license = "MIT"
 repository = "https://github.com/iarley0/rscaling"
-homepage = "https://github.com/iarley0/rscaling"
 
 [lib]
 name = "rscaling_vk_layer"

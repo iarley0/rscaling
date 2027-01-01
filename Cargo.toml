@@ -9,7 +9,6 @@ description = "Clean-room Rust frame generation & GPU upscaler for Linux with an
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/iarley0/rscaling"
-homepage = "https://github.com/iarley0/rscaling"
 keywords = ["vulkan", "frame-generation", "upscaling", "optical-flow", "linux"]
 categories = ["graphics", "rendering", "multimedia::video"]
 
