@@ -25,7 +25,7 @@ pub struct CaptureConfig {
     pub queue_draining_momentum: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LsfgIniConfig {
     pub ui_detection_rate: u32,
     pub ui_detection_threshold: f32,

@@ -619,10 +619,26 @@ impl RscalingApp {
         ui.label(format!("• Estratégia ativa: {}", self.caps.active_strategy));
         ui.label(format!(
             "• PipeWire: {} | xdg-desktop-portal: {} | DRM renderD128: {} | grim: {}",
-            yes_no(self.caps.pipewire_lib),
-            yes_no(self.caps.xdg_desktop_portal),
-            yes_no(self.caps.drm_render_node),
-            yes_no(self.caps.grim_available),
+            if self.caps.pipewire_lib {
+                "sim"
+            } else {
+                "não"
+            },
+            if self.caps.xdg_desktop_portal {
+                "sim"
+            } else {
+                "não"
+            },
+            if self.caps.drm_render_node {
+                "sim"
+            } else {
+                "não"
+            },
+            if self.caps.grim_available {
+                "sim"
+            } else {
+                "não"
+            },
         ));
         ui.label(format!("• Portal ScreenCast: {}", self.portal_status.notes));
         ui.label(format!(
@@ -669,8 +685,4 @@ impl RscalingApp {
             });
         }
     }
-}
-
-fn yes_no(v: bool) -> &'static str {
-    if v { "sim" } else { "não" }
 }

@@ -7,6 +7,12 @@ pub enum GpuColorFormat {
     HdrRgba16Float,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuScaleMode {
+    Quality,
+    Performance,
+}
+
 impl GpuColorFormat {
     pub fn to_wgpu(self) -> wgpu::TextureFormat {
         match self {

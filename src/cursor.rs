@@ -3,21 +3,23 @@ use crate::frame::RgbaFrame;
 #[cfg(feature = "gui")]
 use eframe::egui;
 
+#[derive(Clone, Copy, Debug)]
+pub struct CursorSettings {
+    pub hide: bool,
+    pub clip: bool,
+    pub active: bool,
+}
+
 /// Apply cursor visibility and grabbing/clipping policies to an `egui` viewport.
 #[cfg(feature = "gui")]
-pub fn apply_cursor_settings(
-    ctx: &egui::Context,
-    hide_cursor: bool,
-    clip_cursor: bool,
-    active: bool,
-) {
-    if active && hide_cursor {
+pub fn apply_cursor_settings(ctx: &egui::Context, settings: CursorSettings) {
+    if settings.active && settings.hide {
         ctx.set_cursor_icon(egui::CursorIcon::None);
     } else {
         ctx.set_cursor_icon(egui::CursorIcon::Default);
     }
 
-    let grab = if active && clip_cursor {
+    let grab = if settings.active && settings.clip {
         egui::CursorGrab::Confined
     } else {
         egui::CursorGrab::None

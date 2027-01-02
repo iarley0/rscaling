@@ -23,7 +23,7 @@ use crate::lsfg::LsfgGenerator;
 use crate::pipewire_portal::ScreenCastPortalStatus;
 use crate::profiles::ProfileStore;
 use crate::settings::{Anime4kTier, FrameGenVersion, ScalingFitMode, ScalingType};
-use crate::tray::{TrayGuard, TrayStatus};
+use crate::tray::{TrayActivity, TrayGuard, TrayStatus};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActiveTab {
@@ -117,15 +117,15 @@ impl RscalingApp {
         let mut status_line = "Pronto".to_string();
         if let Some(rs) = &cc.wgpu_render_state {
             let info = rs.adapter.get_info();
-            let shared = GpuContext::from_device(
-                rs.device.clone(),
-                rs.queue.clone(),
-                info.name.clone(),
-                format!("{:?}", info.backend),
-            );
             status_line = format!(
                 "GPU zero-readback ativa: {} ({:?})",
                 info.name, info.backend
+            );
+            let shared = GpuContext::from_device(
+                rs.device.clone(),
+                rs.queue.clone(),
+                info.name,
+                format!("{:?}", info.backend),
             );
             zero_copy_gpu = Some(shared);
             engine.use_gpu = store.use_gpu;
@@ -259,7 +259,7 @@ impl RscalingApp {
         } else {
             CaptureSource::Desktop(self.selected_window().cloned())
         };
-        self.capture_stream = Some(CaptureStream::start_source(source));
+        self.capture_stream = Some(CaptureStream::start(source));
         true
     }
 
@@ -272,7 +272,13 @@ impl RscalingApp {
             self.engine.activate(0);
             self.active_tab = ActiveTab::Preview;
             self.status_line = "Escalonamento em tempo real ativo (stream assíncrono)".to_string();
-            self.tray_status.update(true, self.overlay_open, "Ativo");
+            self.tray_status.update(
+                TrayActivity {
+                    active: true,
+                    overlay_open: self.overlay_open,
+                },
+                "Ativo",
+            );
             self.tray_status.notify("rscaling", "Escalonamento ativado");
         } else {
             self.live_running = false;
@@ -283,13 +289,15 @@ impl RscalingApp {
             self.overlay_open = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             self.status_line = "Escalonamento pausado".to_string();
-            self.tray_status.update(false, false, "Pausado");
+            self.tray_status.update(TrayActivity::default(), "Pausado");
         }
         cursor::apply_cursor_settings(
             ctx,
-            self.engine.settings.hide_cursor,
-            self.engine.settings.clip_cursor,
-            self.live_running,
+            cursor::CursorSettings {
+                hide: self.engine.settings.hide_cursor,
+                clip: self.engine.settings.clip_cursor,
+                active: self.live_running,
+            },
         );
     }
 
@@ -313,8 +321,10 @@ impl RscalingApp {
                 ControlCommand::Overlay => {
                     self.overlay_open = !self.overlay_open;
                     self.tray_status.update(
-                        self.live_running,
-                        self.overlay_open,
+                        TrayActivity {
+                            active: self.live_running,
+                            overlay_open: self.overlay_open,
+                        },
                         "Overlay alternado",
                     );
                     self.status_line = if self.overlay_open {
@@ -344,10 +354,10 @@ impl RscalingApp {
                                 frame: img,
                                 timestamp_s: 0.0,
                             });
-                            if let Some(last) = outs.last() {
+                            if let Some(last) = outs.into_iter().last() {
                                 self.last_output_size = (last.width, last.height);
-                                self.last_cpu_frame = Some(last.clone());
-                                self.upload_preview(ctx, last);
+                                self.upload_preview(ctx, &last);
+                                self.last_cpu_frame = Some(last);
                                 self.preview_source = PreviewSource::CpuImage;
                                 self.status_line = format!("Escalado {}", path.display());
                             }
@@ -416,12 +426,13 @@ impl RscalingApp {
                 .apply_settings(self.store.active().to_settings());
             self.use_synthetic = false;
             self.use_pipewire_node = false;
-            if let Some(existing) = self.windows.iter_mut().find(|w| w.id == active.id) {
-                *existing = active.clone();
+            let active_id = active.id.clone();
+            if let Some(existing) = self.windows.iter_mut().find(|w| w.id == active_id) {
+                *existing = active;
             } else {
-                self.windows.push(active.clone());
+                self.windows.push(active);
             }
-            self.selected_window_id = Some(active.id);
+            self.selected_window_id = Some(active_id);
             self.toggle_live(ctx);
         }
     }
@@ -549,7 +560,7 @@ impl RscalingApp {
                     let mut sched = LsfgGenerator::new(
                         self.engine.settings.frame_gen_version,
                         self.engine.settings.lsfg_mode,
-                        self.engine.config.lsfg.clone(),
+                        self.engine.config.lsfg,
                     );
                     sched.multiplier = self.engine.settings.lsfg_multiplier;
                     sched.target_fps = self.engine.settings.lsfg_target_fps;
@@ -580,10 +591,10 @@ impl RscalingApp {
         let outputs = self.engine.process_frame(captured);
         self.last_frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_output_mult = outputs.len().max(1) as f64;
-        if let Some(frame) = outputs.last() {
+        if let Some(frame) = outputs.into_iter().last() {
             self.last_output_size = (frame.width, frame.height);
-            self.last_cpu_frame = Some(frame.clone());
-            self.upload_preview(ctx, frame);
+            self.upload_preview(ctx, &frame);
+            self.last_cpu_frame = Some(frame);
             self.preview_source = PreviewSource::CpuImage;
         }
     }
@@ -740,84 +751,7 @@ impl RscalingApp {
     }
 }
 
-impl eframe::App for RscalingApp {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.handle_ipc(ctx);
-        self.poll_dialogs(ctx);
-        self.poll_autoscale(ctx);
-
-        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
-            self.fullscreen_overlay = !self.fullscreen_overlay;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen_overlay));
-        }
-        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::S)) {
-            self.toggle_live(ctx);
-        }
-
-        if self.live_running {
-            // Re-apply cursor settings every frame because egui resets cursor icon each frame.
-            cursor::apply_cursor_settings(
-                ctx,
-                self.engine.settings.hide_cursor,
-                self.engine.settings.clip_cursor,
-                true,
-            );
-            self.step_pipeline(ctx, frame);
-            ctx.request_repaint();
-        }
-
-        // Dedicated borderless click-through overlay viewport sized to the primary monitor.
-        if self.overlay_open {
-            let tex_info = self.active_preview_texture();
-            let fit_mode = self.engine.settings.scaling_fit_mode;
-            let disp = self
-                .displays
-                .first()
-                .map(|d| [d.width as f32, d.height as f32])
-                .unwrap_or([1280.0, 720.0]);
-            let overlay_id = egui::ViewportId::from_hash_of("rscaling-overlay-viewport");
-            let builder = egui::ViewportBuilder::default()
-                .with_title("rscaling Overlay")
-                .with_decorations(false)
-                .with_always_on_top()
-                .with_transparent(true)
-                .with_mouse_passthrough(true)
-                .with_inner_size(disp);
-            ctx.show_viewport_immediate(overlay_id, builder, |vctx, _class| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
-                    .show(vctx, |ui| {
-                        let origin = ui.max_rect().min;
-                        if let Some((id, sz)) = tex_info {
-                            let avail = ui.available_size();
-                            let draw_sz = match fit_mode {
-                                ScalingFitMode::Fullscreen => avail,
-                                ScalingFitMode::AspectRatio => {
-                                    let s = (avail.x / sz.x).min(avail.y / sz.y).max(0.1);
-                                    sz * s
-                                }
-                            };
-                            ui.centered_and_justified(|ui| {
-                                ui.image((id, draw_sz));
-                            });
-                        }
-                        self.paint_fps_badge(ui, origin);
-                    });
-            });
-        }
-
-        if !self.fullscreen_overlay {
-            self.ui_chrome(ctx);
-        }
-
-        egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
-            ActiveTab::Scale => self.ui_scale_tab(ui),
-            ActiveTab::Preview => self.ui_preview_tab(ui, ctx, frame),
-            ActiveTab::Config => self.ui_config_tab(ui),
-            ActiveTab::System => self.ui_system_tab(ui),
-        });
-    }
-}
+mod update;
 
 fn configure_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();

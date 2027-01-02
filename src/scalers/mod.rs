@@ -49,7 +49,17 @@ pub fn scale_frame(src: &RgbaFrame, algo: ScalingType, params: &ScaleParams) -> 
         ScalingType::Fsr => fsr::scale_fsr(src, w, h, params.sharpness),
         ScalingType::Nis => nis::scale_nis(src, w, h, params.sharpness),
         ScalingType::Sgsr => sgsr::scale_sgsr(src, w, h, params.sharpness),
-        ScalingType::Ls1 => ls1::scale_ls1(src, w, h, params.sharpness, params.performance),
+        ScalingType::Ls1 => ls1::scale_ls1(
+            src,
+            w,
+            h,
+            params.sharpness,
+            if params.performance {
+                ls1::Ls1Mode::Performance
+            } else {
+                ls1::Ls1Mode::Standard
+            },
+        ),
         ScalingType::Anime4k => {
             anime4k::scale_anime4k(src, w, h, params.sharpness, params.anime4k_tier)
         }

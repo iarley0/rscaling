@@ -390,7 +390,14 @@ show_captured = 1\n";
         let src = RgbaFrame::synthetic_scene(101, 57, 0);
         let curr = RgbaFrame::synthetic_scene(101, 57, 4);
 
-        let fsr_out = gpu.scale_frame(&src, ScalingType::Fsr, 203, 115, 0.8, false);
+        let fsr_out = gpu.scale_frame(
+            &src,
+            ScalingType::Fsr,
+            203,
+            115,
+            0.8,
+            crate::gpu::GpuScaleMode::Quality,
+        );
         assert!(fsr_out.is_ok());
         if let Ok(img) = fsr_out {
             assert_eq!(img.width, 203);
@@ -405,12 +412,26 @@ show_captured = 1\n";
                 step.set_rgba(x, y, [v, v, v, 255]);
             }
         }
-        if let Ok(step_out) = gpu.scale_frame(&step, ScalingType::Ls1, 64, 64, 1.0, false) {
+        if let Ok(step_out) = gpu.scale_frame(
+            &step,
+            ScalingType::Ls1,
+            64,
+            64,
+            1.0,
+            crate::gpu::GpuScaleMode::Quality,
+        ) {
             assert!(step_out.get_rgba(33, 32)[0] >= step_out.get_rgba(30, 32)[0]);
         }
 
         // Verify multi-pass Anime4K differs from plain Bilinear on GPU
-        let bilin = gpu.scale_frame(&src, ScalingType::Bilinear, 202, 114, 0.5, false);
+        let bilin = gpu.scale_frame(
+            &src,
+            ScalingType::Bilinear,
+            202,
+            114,
+            0.5,
+            crate::gpu::GpuScaleMode::Quality,
+        );
         let a4k = gpu.scale_frame_with_tier(
             &src,
             &gpu::GpuScaleConfig {
@@ -464,7 +485,8 @@ show_captured = 1\n";
 
     #[test]
     fn capture_stream_synthetic_delivers_frames() {
-        let mut stream = capture_stream::CaptureStream::start(None, true);
+        let mut stream =
+            capture_stream::CaptureStream::start(crate::capture_stream::CaptureSource::Synthetic);
         let mut got = false;
         for _ in 0..20 {
             if let Some(f) = stream.try_take_latest() {
@@ -497,7 +519,13 @@ show_captured = 1\n";
         #[cfg(feature = "pipewire-native")]
         assert!(pipewire_stream::pipewire_native_version().is_some());
         let mut tray = tray::TrayStatus::default();
-        tray.update(true, false, "Active");
+        tray.update(
+            tray::TrayActivity {
+                active: true,
+                overlay_open: false,
+            },
+            "Active",
+        );
         assert!(tray.active);
         assert_eq!(tray.last_message, "Active");
     }

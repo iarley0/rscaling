@@ -2,6 +2,12 @@ use crate::frame::{RgbaFrame, luma};
 use crate::scalers::bicubic_cas::apply_cas;
 use crate::scalers::fsr::scale_fsr;
 
+#[derive(Clone, Copy, Debug)]
+pub enum Ls1Mode {
+    Standard,
+    Performance,
+}
+
 /// Clean-room LS1-inspired adaptive upscaler with standard (`LS1`) and performance (`LS1_P`) modes,
 /// mirroring `Lossless.dll`'s `LS1::vftable` and `LS1_P::vftable`.
 pub fn scale_ls1(
@@ -9,9 +15,9 @@ pub fn scale_ls1(
     out_w: usize,
     out_h: usize,
     sharpness: f32,
-    performance: bool,
+    mode: Ls1Mode,
 ) -> RgbaFrame {
-    if performance {
+    if matches!(mode, Ls1Mode::Performance) {
         // LS1_P: fast edge-preserving upscale + lightweight unsharp pass
         let fast = scale_fsr(src, out_w, out_h, sharpness * 0.65);
         return fast;

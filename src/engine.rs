@@ -50,11 +50,7 @@ impl LosslessEngine {
         let frametimes = FrametimeBuffer::from_config(&config.capture);
         let queue = FrameQueue::new(4, config.capture.queue_draining_momentum);
         let settings = Settings::default();
-        let lsfg = LsfgGenerator::new(
-            settings.frame_gen_version,
-            settings.lsfg_mode,
-            config.lsfg.clone(),
-        );
+        let lsfg = LsfgGenerator::new(settings.frame_gen_version, settings.lsfg_mode, config.lsfg);
         Self {
             initialized: false,
             active: false,
@@ -125,7 +121,7 @@ impl LosslessEngine {
             self.settings.queue_target.max(1) as usize + 2,
             config.capture.queue_draining_momentum,
         );
-        self.lsfg.ini = config.lsfg.clone();
+        self.lsfg.ini = config.lsfg;
         self.config = config;
     }
 

@@ -101,16 +101,7 @@ impl std::fmt::Debug for CaptureStream {
 }
 
 impl CaptureStream {
-    pub fn start(target: Option<WindowInfo>, synthetic: bool) -> Self {
-        let source = if synthetic {
-            CaptureSource::Synthetic
-        } else {
-            CaptureSource::Desktop(target)
-        };
-        Self::start_source(source)
-    }
-
-    pub fn start_source(source: CaptureSource) -> Self {
+    pub fn start(source: CaptureSource) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let slot = Arc::new(Mutex::new(SharedSlot {
             latest: None,

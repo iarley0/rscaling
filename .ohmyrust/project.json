@@ -1,0 +1,21 @@
+{
+  "ci": null,
+  "linker": null,
+  "lints": "beautiful-rust",
+  "updated_at": "2027-01-01T20:43:05Z",
+  "waivers": [
+    {
+      "added_at": "2027-01-01T21:52:28Z",
+      "file": "vk-layer/src/layer.rs",
+      "reason": "Khronos Vulkan Loader-Layer C ABI requires converting PFN_vkVoidFunction to/from typed extern system function pointers",
+      "rule": "TRANSMUTE_USAGE"
+    },
+    {
+      "added_at": "2027-01-02T03:31:34Z",
+      "file": "src/c_api.rs",
+      "reason": "Lossless.dll ApplySettings is a fixed exported C ABI; bool parameter types cannot change without breaking compatibility.",
+      "rule": "RAW_BOOL_PARAM"
+    }
+  ],
+  "workspace": false
+}

@@ -10,6 +10,12 @@ pub struct TrayStatus {
     pub last_message: String,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TrayActivity {
+    pub active: bool,
+    pub overlay_open: bool,
+}
+
 impl Default for TrayStatus {
     fn default() -> Self {
         Self {
@@ -21,9 +27,9 @@ impl Default for TrayStatus {
 }
 
 impl TrayStatus {
-    pub fn update(&mut self, active: bool, overlay_open: bool, message: impl Into<String>) {
-        self.active = active;
-        self.overlay_open = overlay_open;
+    pub fn update(&mut self, activity: TrayActivity, message: impl Into<String>) {
+        self.active = activity.active;
+        self.overlay_open = activity.overlay_open;
         self.last_message = message.into();
     }
 

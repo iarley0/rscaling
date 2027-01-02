@@ -323,7 +323,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         mult,
         flow_scale,
         sharpness,
-        log,
+        if log {
+            rscaling::vk_layer::LayerLogMode::Enabled
+        } else {
+            rscaling::vk_layer::LayerLogMode::Quiet
+        },
     )?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));

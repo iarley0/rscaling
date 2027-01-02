@@ -9,6 +9,12 @@ const LAYER_LIB_NAME: &str = "librscaling_vk_layer.so";
 const LAYER_JSON_NAME: &str = "VkLayer_rscaling.json";
 const PORTABLE_LIB_PATH: &str = "./librscaling_vk_layer.so";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerLogMode {
+    Quiet,
+    Enabled,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VkLayerStatus {
     pub manifest_path: PathBuf,
@@ -215,7 +221,7 @@ pub fn launch_with_layer(
     multiplier: u32,
     flow_scale: f32,
     sharpness: f32,
-    log: bool,
+    log: LayerLogMode,
 ) -> Result<ExitStatus, String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -229,7 +235,7 @@ pub fn launch_with_layer(
             "RSCALING_SHARPNESS",
             format!("{:.2}", sharpness.clamp(0.0, 1.0)),
         );
-    if log {
+    if log == LayerLogMode::Enabled {
         cmd.env("RSCALING_LOG", "1");
     }
     cmd.status()
