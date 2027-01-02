@@ -22,6 +22,9 @@ pub mod settings;
 pub mod tray;
 pub mod vk_layer;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -36,6 +39,13 @@ mod tests {
     use crate::profiles::ProfileStore;
     use crate::scalers::{ScaleParams, crop_frame, scale_frame};
     use crate::settings::{Anime4kTier, FrameGenVersion, LsfgMode, ScalingType, Settings};
+
+    #[test]
+    fn rgba_frame_from_raw_requires_exact_buffer_length() {
+        assert!(RgbaFrame::from_raw(1, 1, vec![0; 4]).is_ok());
+        assert!(RgbaFrame::from_raw(1, 1, vec![0; 3]).is_err());
+        assert!(RgbaFrame::from_raw(1, 1, vec![0; 5]).is_err());
+    }
 
     #[test]
     fn config_round_trip_matches_lossless_defaults() {

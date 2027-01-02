@@ -17,6 +17,13 @@ test:
 release:
   cargo build --locked --release --workspace
 
+kani:
+  cargo kani -p rscaling-vk-layer --output-format terse
+  cargo kani -p rscaling --no-default-features --output-format terse
+
+verus:
+  verus verus/rscaling_proofs.rs
+
 cov:
   cargo llvm-cov --all-features --workspace
 

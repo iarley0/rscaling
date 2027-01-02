@@ -2,6 +2,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
+pub(crate) fn checked_rgba_byte_len(width: usize, height: usize) -> Option<usize> {
+    width.checked_mul(height)?.checked_mul(4)
+}
+
 /// Packed RGBA8 image buffer used across all capture, scaling, and frame-generation stages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RgbaFrame {
@@ -21,9 +25,7 @@ impl RgbaFrame {
     }
 
     pub fn from_raw(width: usize, height: usize, data: Vec<u8>) -> Result<Self, String> {
-        let expected = width
-            .checked_mul(height)
-            .and_then(|px| px.checked_mul(4))
+        let expected = checked_rgba_byte_len(width, height)
             .ok_or_else(|| "frame dimensions overflow".to_string())?;
         if data.len() != expected {
             return Err(format!(

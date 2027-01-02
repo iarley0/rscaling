@@ -3,6 +3,9 @@ pub mod layer;
 pub mod pipeline;
 mod vk_helpers;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 pub use layer::{
     vkGetDeviceProcAddr, vkGetInstanceProcAddr, vkNegotiateLoaderLayerInterfaceVersion,
 };

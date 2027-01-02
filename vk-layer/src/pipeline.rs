@@ -62,14 +62,21 @@ impl FramePacer {
     /// Record a real frame arrival and return the per-step soft-pace sleep duration (clamped so we
     /// never block an uncapped game thread for more than 45% of its net frame time or 10 ms total).
     pub fn on_arrival(&mut self, now: Instant, mult: u32) -> Duration {
-        if let Some(prev) = self.last_arrival {
-            let raw_ns = now.duration_since(prev).as_nanos() as u64;
-            let net_ns = raw_ns.saturating_sub(self.last_sleep_ns) as f64;
+        let raw_ns = self
+            .last_arrival
+            .map(|prev| now.duration_since(prev).as_nanos() as u64);
+        self.last_arrival = Some(now);
+        self.update_interval_ns(raw_ns, mult)
+    }
+
+    /// Pure arithmetic core of `on_arrival` (directly verifiable by Kani without `clock_gettime`).
+    pub fn update_interval_ns(&mut self, raw_ns: Option<u64>, mult: u32) -> Duration {
+        if let Some(raw) = raw_ns {
+            let net_ns = raw.saturating_sub(self.last_sleep_ns) as f64;
             if (2_000_000.0..=100_000_000.0).contains(&net_ns) {
                 self.ema_interval_ns = self.ema_interval_ns * 0.85 + net_ns * 0.15;
             }
         }
-        self.last_arrival = Some(now);
         self.last_sleep_ns = 0;
 
         let gen_steps = f64::from(mult.saturating_sub(1).max(1));

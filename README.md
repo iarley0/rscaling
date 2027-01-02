@@ -182,6 +182,11 @@ cargo fmt --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features   # includes real Vulkan 1.0 GPU compute test
 cargo test --locked --no-default-features        # pure-Rust headless build check
+
+# Formal verification (Kani CBMC model checking + Verus SMT/Z3 proofs)
+cargo kani -p rscaling-vk-layer --output-format terse
+cargo kani -p rscaling --no-default-features --output-format terse
+verus verus/rscaling_proofs.rs
 ```
 
 ---
