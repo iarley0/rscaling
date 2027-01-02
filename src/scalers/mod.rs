@@ -49,7 +49,7 @@ pub fn scale_frame(src: &RgbaFrame, algo: ScalingType, params: &ScaleParams) -> 
         ScalingType::Fsr => fsr::scale_fsr(src, w, h, params.sharpness),
         ScalingType::Nis => nis::scale_nis(src, w, h, params.sharpness),
         ScalingType::Sgsr => sgsr::scale_sgsr(src, w, h, params.sharpness),
-        ScalingType::Ls1 => ls1::scale_ls1(
+        ScalingType::Ls1 => ls1::scale_ls1_with_mode(
             src,
             w,
             h,

@@ -27,7 +27,17 @@ impl Default for TrayStatus {
 }
 
 impl TrayStatus {
-    pub fn update(&mut self, activity: TrayActivity, message: impl Into<String>) {
+    pub fn update(&mut self, active: bool, overlay_open: bool, message: impl Into<String>) {
+        self.update_activity(
+            TrayActivity {
+                active,
+                overlay_open,
+            },
+            message,
+        );
+    }
+
+    pub fn update_activity(&mut self, activity: TrayActivity, message: impl Into<String>) {
         self.active = activity.active;
         self.overlay_open = activity.overlay_open;
         self.last_message = message.into();

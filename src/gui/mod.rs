@@ -259,7 +259,7 @@ impl RscalingApp {
         } else {
             CaptureSource::Desktop(self.selected_window().cloned())
         };
-        self.capture_stream = Some(CaptureStream::start(source));
+        self.capture_stream = Some(CaptureStream::start_source(source));
         true
     }
 
@@ -272,7 +272,7 @@ impl RscalingApp {
             self.engine.activate(0);
             self.active_tab = ActiveTab::Preview;
             self.status_line = "Escalonamento em tempo real ativo (stream assíncrono)".to_string();
-            self.tray_status.update(
+            self.tray_status.update_activity(
                 TrayActivity {
                     active: true,
                     overlay_open: self.overlay_open,
@@ -289,9 +289,10 @@ impl RscalingApp {
             self.overlay_open = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             self.status_line = "Escalonamento pausado".to_string();
-            self.tray_status.update(TrayActivity::default(), "Pausado");
+            self.tray_status
+                .update_activity(TrayActivity::default(), "Pausado");
         }
-        cursor::apply_cursor_settings(
+        cursor::apply_cursor_policy(
             ctx,
             cursor::CursorSettings {
                 hide: self.engine.settings.hide_cursor,
@@ -320,7 +321,7 @@ impl RscalingApp {
                 }
                 ControlCommand::Overlay => {
                     self.overlay_open = !self.overlay_open;
-                    self.tray_status.update(
+                    self.tray_status.update_activity(
                         TrayActivity {
                             active: self.live_running,
                             overlay_open: self.overlay_open,

@@ -12,7 +12,25 @@ pub struct CursorSettings {
 
 /// Apply cursor visibility and grabbing/clipping policies to an `egui` viewport.
 #[cfg(feature = "gui")]
-pub fn apply_cursor_settings(ctx: &egui::Context, settings: CursorSettings) {
+pub fn apply_cursor_settings(
+    ctx: &egui::Context,
+    hide_cursor: bool,
+    clip_cursor: bool,
+    active: bool,
+) {
+    apply_cursor_policy(
+        ctx,
+        CursorSettings {
+            hide: hide_cursor,
+            clip: clip_cursor,
+            active,
+        },
+    );
+}
+
+/// Apply cursor visibility and grabbing/clipping policies using [`CursorSettings`].
+#[cfg(feature = "gui")]
+pub fn apply_cursor_policy(ctx: &egui::Context, settings: CursorSettings) {
     if settings.active && settings.hide {
         ctx.set_cursor_icon(egui::CursorIcon::None);
     } else {

@@ -317,7 +317,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         );
     }
 
-    let status = rscaling::vk_layer::launch_with_layer(
+    let status = rscaling::vk_layer::launch_with_layer_mode(
         program,
         &cmd_args[1..],
         mult,

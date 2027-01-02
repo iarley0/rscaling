@@ -221,6 +221,23 @@ pub fn launch_with_layer(
     multiplier: u32,
     flow_scale: f32,
     sharpness: f32,
+    log: bool,
+) -> Result<ExitStatus, String> {
+    let mode = if log {
+        LayerLogMode::Enabled
+    } else {
+        LayerLogMode::Quiet
+    };
+    launch_with_layer_mode(program, args, multiplier, flow_scale, sharpness, mode)
+}
+
+/// Launch a command with `ENABLE_RSCALING=1` and layer parameters configured using [`LayerLogMode`].
+pub fn launch_with_layer_mode(
+    program: &str,
+    args: &[String],
+    multiplier: u32,
+    flow_scale: f32,
+    sharpness: f32,
     log: LayerLogMode,
 ) -> Result<ExitStatus, String> {
     let mut cmd = Command::new(program);

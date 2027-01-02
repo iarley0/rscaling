@@ -15,6 +15,42 @@
       "file": "src/c_api.rs",
       "reason": "Lossless.dll ApplySettings is a fixed exported C ABI; bool parameter types cannot change without breaking compatibility.",
       "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2027-01-02T07:07:36Z",
+      "file": "src/scalers/ls1.rs",
+      "reason": "Preserves v0.8.2 public Rust API signature of scale_ls1 without bumping crate version",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2027-01-02T07:07:36Z",
+      "file": "src/gpu/mod.rs",
+      "reason": "Preserves v0.8.2 public Rust API signature of GpuContext::scale_frame without bumping crate version",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2027-01-02T07:07:36Z",
+      "file": "src/capture_stream.rs",
+      "reason": "Preserves v0.8.2 public Rust API signature of CaptureStream::start without bumping crate version",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2027-01-02T07:07:36Z",
+      "file": "src/cursor.rs",
+      "reason": "Preserves v0.8.2 public Rust API signature of apply_cursor_settings without bumping crate version",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2027-01-02T07:07:36Z",
+      "file": "src/tray.rs",
+      "reason": "Preserves v0.8.2 public Rust API signature of TrayStatus::update without bumping crate version",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2027-01-02T07:07:36Z",
+      "file": "src/vk_layer.rs",
+      "reason": "Preserves v0.8.2 public Rust API signature of launch_with_layer without bumping crate version",
+      "rule": "RAW_BOOL_PARAM"
     }
   ],
   "workspace": false

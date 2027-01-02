@@ -15,6 +15,22 @@ pub fn scale_ls1(
     out_w: usize,
     out_h: usize,
     sharpness: f32,
+    performance: bool,
+) -> RgbaFrame {
+    let mode = if performance {
+        Ls1Mode::Performance
+    } else {
+        Ls1Mode::Standard
+    };
+    scale_ls1_with_mode(src, out_w, out_h, sharpness, mode)
+}
+
+/// Clean-room LS1-inspired adaptive upscaler parameterized by [`Ls1Mode`].
+pub fn scale_ls1_with_mode(
+    src: &RgbaFrame,
+    out_w: usize,
+    out_h: usize,
+    sharpness: f32,
     mode: Ls1Mode,
 ) -> RgbaFrame {
     if matches!(mode, Ls1Mode::Performance) {

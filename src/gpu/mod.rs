@@ -508,6 +508,23 @@ impl GpuContext {
         out_w: usize,
         out_h: usize,
         sharpness: f32,
+        performance: bool,
+    ) -> Result<RgbaFrame, String> {
+        let mode = if performance {
+            GpuScaleMode::Performance
+        } else {
+            GpuScaleMode::Quality
+        };
+        self.scale_frame_with_mode(src, algo, out_w, out_h, sharpness, mode)
+    }
+
+    pub fn scale_frame_with_mode(
+        &self,
+        src: &RgbaFrame,
+        algo: ScalingType,
+        out_w: usize,
+        out_h: usize,
+        sharpness: f32,
         mode: GpuScaleMode,
     ) -> Result<RgbaFrame, String> {
         self.scale_frame_with_tier(

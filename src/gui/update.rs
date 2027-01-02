@@ -16,7 +16,7 @@ impl eframe::App for RscalingApp {
 
         if self.live_running {
             // Re-apply cursor settings every frame because egui resets cursor icon each frame.
-            cursor::apply_cursor_settings(
+            cursor::apply_cursor_policy(
                 ctx,
                 cursor::CursorSettings {
                     hide: self.engine.settings.hide_cursor,
